@@ -71,7 +71,10 @@ jobs:
                   copied += 1
           report.append(f'Copied {copied} .inc/.h files into kernel/bsd/dev/')
 
-          # Apply kernel-touching patches 001..limit cleanly in order
+          # Minimal clean allowlist: build fix (001) + speaker (042, 097) +
+          # WCD934x/SLIMbus mic stack (101..143). Explicitly EXCLUDES lab/bringup
+          # patches 013/030/056..065 that disable cellular data or alter ufs_darwin_data!
+          ALLOW = {1, 42, 97, 101, 102, 109, 110, 112, 113, 138, 139, 140, 141, 142, 143}
           patches = sorted(glob.glob(os.path.join(k20, 'p1', 'patches', '*.patch')))
           applied, skipped, failed = [], [], []
           for p in patches:
@@ -80,7 +83,7 @@ jobs:
               if not m:
                   continue
               num = int(m.group(1))
-              if num > limit:
+              if num not in ALLOW or num > limit:
                   continue
               txt = open(p, 'r', errors='replace').read()
               files = [ln[6:].strip() for ln in txt.splitlines() if ln.startswith('+++ b/')]
@@ -94,27 +97,32 @@ jobs:
                   applied.append(bn)
                   report.append(f'APPLIED {bn}')
               else:
-                  # Filter cleanly by splitting on "diff --git " or "--- " file headers
-                  if '\ndiff --git ' in txt or txt.startswith('diff --git '):
-                      chunks = re.split(r'(?=^diff --git )', txt, flags=re.M)
+                  # Fallback: try 3-way or fuzz via GNU patch -p1 for minor line-offset drift
+                  r_p = subprocess.run(['patch', '-d', base, '-p1', '--forward', '--fuzz=3', '-i', os.path.abspath(p)], capture_output=True, text=True)
+                  if r_p.returncode == 0:
+                      applied.append(bn + ' (fuzz)')
+                      report.append(f'APPLIED-FUZZ {bn}')
                   else:
-                      chunks = re.split(r'(?=^--- )', txt, flags=re.M)
-                  parts = []
-                  for ch in chunks:
-                      m2 = re.search(r'^\+\+\+ b/(.+)$', ch, flags=re.M)
-                      if m2 and m2.group(1).strip().startswith(('kernel/', 'xnu/', 'xnu-deps/')):
-                          parts.append(ch)
-                  filtered = '/tmp/_filt.patch'
-                  open(filtered, 'w').write(''.join(parts))
-                  r2 = subprocess.run(['git', '-C', base, 'apply', '--check', filtered], capture_output=True, text=True)
-                  if r2.returncode == 0 and parts:
-                      subprocess.check_call(['git', '-C', base, 'apply', filtered])
-                      applied.append(bn + ' (kernel-only)')
-                      report.append(f'APPLIED-FILTERED {bn}')
-                  else:
-                      err = (r2.stderr or r.stderr).strip().splitlines()[:2]
+                      err = (r.stderr + ' | ' + r_p.stdout).strip().splitlines()[:3]
                       failed.append((bn, ' | '.join(err)))
                       report.append(f'FAILED {bn}: {" | ".join(err)}')
+
+          # Enable persistent RW /dev/ufs_darwin_data (public source defaults to 0!)
+          for cfg in [
+              os.path.join(base, 'kernel', 'bsd', 'dev', 'raphael-data-config.h'),
+              os.path.join(base, 'xnuloader', 'raphael-data-config.h'),
+          ]:
+              if os.path.isfile(cfg):
+                  ct = open(cfg).read()
+                  ct = ct.replace('#define RAPHAEL_DATA_ARMED 0', '#define RAPHAEL_DATA_ARMED 1')
+                  open(cfg, 'w').write(ct)
+                  assert '#define RAPHAEL_DATA_ARMED 1' in ct, f'Failed to arm {cfg}'
+                  report.append(f'ARMED RAPHAEL_DATA_ARMED=1 in {cfg}')
+
+          # Confirm cellular data (raphael_ipa_data_start) is untouched (no p1qmi stub!)
+          qmi_h = open(os.path.join(base, 'kernel', 'bsd', 'dev', 'hakios.raphael-ipa-qmi.h')).read()
+          assert 'raphael_ipa_data_start' in qmi_h and 'p1qmi:' not in qmi_h, 'Cellular IPA QMI unexpectedly modified!'
+          report.append('CHECK hakios.raphael-ipa-qmi.h: raphael_ipa_data_start intact, no p1qmi stub')
 
           # Copy all p1/src *.inc and *.h into kernel/bsd/dev/, kernel/osfmk/arm64/,
           # kernel/iokit/Kernel/, AND any other kernel/ dir referencing "p1-*.h" / "p1-*.inc".
