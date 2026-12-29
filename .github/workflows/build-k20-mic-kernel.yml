@@ -84,36 +84,26 @@ jobs:
                   continue
               txt = open(p, 'r', errors='replace').read()
               files = [ln[6:].strip() for ln in txt.splitlines() if ln.startswith('+++ b/')]
-              kfiles = [f for f in files if f.startswith('kernel/') or f.startswith('xnu/') or f.startswith('xnu-deps/')]
+              kfiles = [f for f in files if f.startswith(('kernel/', 'xnu/', 'xnu-deps/'))]
               if not kfiles:
                   skipped.append((bn, 'non-kernel'))
                   continue
-              # Filter to only kernel/xnu/xnu-deps hunks if mixed
               r = subprocess.run(['git', '-C', base, 'apply', '--check', os.path.abspath(p)], capture_output=True, text=True)
               if r.returncode == 0:
                   subprocess.check_call(['git', '-C', base, 'apply', os.path.abspath(p)])
                   applied.append(bn)
                   report.append(f'APPLIED {bn}')
               else:
-                  # Try filtering out non-kernel file diffs (e.g. tools/, userland/, docs/)
-                  chunks = re.split(r'(?=^diff --git |^--- a/)', txt, flags=re.M)
-                  # Rebuild using --- a/ headers
+                  # Filter cleanly by splitting on "diff --git " or "--- " file headers
+                  if '\ndiff --git ' in txt or txt.startswith('diff --git '):
+                      chunks = re.split(r'(?=^diff --git )', txt, flags=re.M)
+                  else:
+                      chunks = re.split(r'(?=^--- )', txt, flags=re.M)
                   parts = []
-                  cur = []
-                  keep = False
-                  for ln in txt.splitlines(True):
-                      if ln.startswith('--- a/'):
-                          if cur and keep:
-                              parts.extend(cur)
-                          cur = [ln]
-                          keep = ln.startswith(('--- a/kernel/', '--- a/xnu/', '--- a/xnu-deps/', '--- /dev/null'))
-                      elif ln.startswith('+++ b/') and cur and cur[0].startswith('--- /dev/null'):
-                          keep = ln.startswith(('+++ b/kernel/', '+++ b/xnu/', '+++ b/xnu-deps/'))
-                          cur.append(ln)
-                      else:
-                          cur.append(ln)
-                  if cur and keep:
-                      parts.extend(cur)
+                  for ch in chunks:
+                      m2 = re.search(r'^\+\+\+ b/(.+)$', ch, flags=re.M)
+                      if m2 and m2.group(1).strip().startswith(('kernel/', 'xnu/', 'xnu-deps/')):
+                          parts.append(ch)
                   filtered = '/tmp/_filt.patch'
                   open(filtered, 'w').write(''.join(parts))
                   r2 = subprocess.run(['git', '-C', base, 'apply', '--check', filtered], capture_output=True, text=True)
@@ -122,9 +112,36 @@ jobs:
                       applied.append(bn + ' (kernel-only)')
                       report.append(f'APPLIED-FILTERED {bn}')
                   else:
-                      err = (r.stderr or r2.stderr).strip().splitlines()[:2]
+                      err = (r2.stderr or r.stderr).strip().splitlines()[:2]
                       failed.append((bn, ' | '.join(err)))
                       report.append(f'FAILED {bn}: {" | ".join(err)}')
+
+          # Copy all p1/src *.inc and *.h into kernel/bsd/dev/, kernel/osfmk/arm64/,
+          # kernel/iokit/Kernel/, AND any other kernel/ dir referencing "p1-*.h" / "p1-*.inc".
+          inc_dirs = {
+              os.path.join(base, 'kernel', 'bsd', 'dev'),
+              os.path.join(base, 'kernel', 'osfmk', 'arm64'),
+              os.path.join(base, 'kernel', 'iokit', 'Kernel'),
+          }
+          p1_files = [fn for fn in sorted(os.listdir(src_dir)) if fn.endswith(('.inc', '.h'))]
+          p1_pat = re.compile(r'#include\s+["<](p1-[^">]+\.(?:h|inc))[">]')
+          for root, _dirs, fnames in os.walk(os.path.join(base, 'kernel')):
+              if os.sep + 'BUILD' + os.sep in root:
+                  continue
+              for fn in fnames:
+                  if not fn.endswith(('.c', '.cpp', '.h', '.inc', '.s', '.S')):
+                      continue
+                  try:
+                      ftxt = open(os.path.join(root, fn), 'r', errors='ignore').read()
+                  except OSError:
+                      continue
+                  if p1_pat.search(ftxt):
+                      inc_dirs.add(root)
+          for dst in sorted(inc_dirs):
+              if os.path.isdir(dst):
+                  for fn in p1_files:
+                      shutil.copy2(os.path.join(src_dir, fn), os.path.join(dst, fn))
+                  report.append(f'Copied {len(p1_files)} p1 .inc/.h files into {dst}')
 
           print(f'Applied: {len(applied)}, Skipped(non-kernel): {len(skipped)}, Failed: {len(failed)}')
           for line in report:
@@ -155,16 +172,18 @@ jobs:
           txt = open(p).read()
           changed = 0
           for old, new in [
-              ('if (v > 0x4000) v = 0x4000;', 'if (v > 0x7000) v = 0x7000;'),
-              ('if (v < -0x4000) v = -0x4000;', 'if (v < -0x7000) v = -0x7000;'),
-              ('if (l > 16384) l = 16384;', 'if (l > 28672) l = 28672;'),
-              ('if (l < -16384) l = -16384;', 'if (l < -28672) l = -28672;'),
-              ('if (r > 16384) r = 16384;', 'if (r > 28672) r = 28672;'),
-              ('if (r < -16384) r = -16384;', 'if (r < -28672) r = -28672;'),
+              ('if (out > 4096) out = 4096;', 'if (out > 28672) out = 28672;'),
+              ('if (out < -4096) out = -4096;', 'if (out < -28672) out = -28672;'),
+              ('if (output > 4096) output = 4096;', 'if (output > 28672) output = 28672;'),
+              ('if (output < -4096) output = -4096;', 'if (output < -28672) output = -28672;'),
+              ('\t\tbelow = 144;', '\t\tbelow = 24;'),
+              ('if (below < 144) below = 144;', 'if (below < 16) below = 16;'),
+              ('raphael_pcm_gain = 0; on = guard_on = false; given_up = true;', 'on = guard_on = false; given_up = false;'),
           ]:
               if old in txt:
                   txt = txt.replace(old, new)
                   changed += 1
+                  print(f'  PATCHED: {old} -> {new}')
           if changed:
               open(p, 'w').write(txt)
           print(f'r32 sound.c tweaks applied: {changed}')
@@ -215,7 +234,7 @@ jobs:
           import hashlib, pathlib, struct, sys
           data = pathlib.Path(sys.argv[1]).read_bytes()
           assert struct.unpack_from('<II', data) == (0xfeedfacf, 0x100000c), 'not ARM64 Mach-O'
-          for marker in [b'hakios', b'hakios-mic', b'raphael-bt', b'tfa9874']:
+          for marker in [b'hakios', b'hakios-mic', b'raphael-bt', b'tfa9874', b'raphael_baseband', b'charge-guard6']:
               print(f'Marker {marker.decode()}: {marker in data.lower() or marker in data}')
           print('Kernel bytes:', len(data), 'sha256:', hashlib.sha256(data).hexdigest())
           PY
