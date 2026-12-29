@@ -83,7 +83,7 @@ jobs:
               if num > limit:
                   continue
               txt = open(p, 'r', errors='replace').read()
-              files = [ln[4:].strip() for ln in txt.splitlines() if ln.startswith('+++ b/')]
+              files = [ln[6:].strip() for ln in txt.splitlines() if ln.startswith('+++ b/')]
               kfiles = [f for f in files if f.startswith('kernel/') or f.startswith('xnu/') or f.startswith('xnu-deps/')]
               if not kfiles:
                   skipped.append((bn, 'non-kernel'))
@@ -140,6 +140,7 @@ jobs:
               ('p1-mic-device.inc', 'hakios.mic.c', mic),
           ]:
               print(f'CHECK {name} contains {sym}: {sym in src}')
+          assert 'p1-slim.inc' in adsp and 'hakios_raphael_input_session' in adsp and 'p1-mic-device.inc' in mic, 'Mic patches did not apply!'
           PY
 
       - name: Apply r32 speaker audio safety tweaks in source (if matched)
@@ -167,6 +168,7 @@ jobs:
           if changed:
               open(p, 'w').write(txt)
           print(f'r32 sound.c tweaks applied: {changed}')
+          assert 'p1-slim.inc' in adsp and 'hakios_raphael_input_session' in adsp and 'p1-mic-device.inc' in mic, 'Mic patches did not apply!'
           PY
 
       - name: Check patch logs & build XNU kernel
@@ -189,14 +191,6 @@ jobs:
           chmod +x /tmp/k20-clang/clang
           ln -sf clang /tmp/k20-clang/clang++
           export PATH="/tmp/k20-clang:$PATH"
-          if [ -f xnu/apply.sh ]; then
-            xnu/apply.sh
-          elif [ -f kernel/apply.sh ]; then
-            kernel/apply.sh
-          else
-            echo "Listing root:"; ls -la
-            exit 1
-          fi
           if ! xnu-deps/setup.sh; then
             echo 'xnu-deps/setup.sh failed:'
             for log in xnu-deps/*.log xnu-deps/*/*.log; do
@@ -225,6 +219,7 @@ jobs:
           for marker in [b'hakios', b'hakios-mic', b'raphael-bt', b'tfa9874']:
               print(f'Marker {marker.decode()}: {marker in data.lower() or marker in data}')
           print('Kernel bytes:', len(data), 'sha256:', hashlib.sha256(data).hexdigest())
+          assert 'p1-slim.inc' in adsp and 'hakios_raphael_input_session' in adsp and 'p1-mic-device.inc' in mic, 'Mic patches did not apply!'
           PY
           cp "$K" "$GITHUB_WORKSPACE/output/k20-mic-kernel.bin"
           cd "$GITHUB_WORKSPACE/output"
