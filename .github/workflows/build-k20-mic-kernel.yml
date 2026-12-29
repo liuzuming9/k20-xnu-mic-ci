@@ -187,6 +187,28 @@ jobs:
           if changed:
               open(p, 'w').write(txt)
           print(f'r32 sound.c tweaks applied: {changed}')
+
+          # Allow volte_rx alongside mediaserverd on /dev/hakios-mic, and allow
+          # /dev/hakios-mic to register with ufs_write=1 (live RW iOS root).
+          for mp in [
+              'raphael/kernel/bsd/dev/p1-mic-device.inc',
+              'raphael/kernel/osfmk/arm64/p1-mic-device.inc',
+              'raphael/kernel/iokit/Kernel/p1-mic-device.inc',
+          ]:
+              if os.path.isfile(mp):
+                  mt = open(mp).read()
+                  old_m = 'if (strcmp(name,"mediaserverd") || !(flags&FREAD) || (flags&FWRITE)) return EACCES;'
+                  new_m = 'if ((strcmp(name,"mediaserverd") && strcmp(name,"volte_rx")) || !(flags&FREAD) || (flags&FWRITE)) return EACCES;'
+                  assert old_m in mt, f'Expected mediaserverd guard not found in {mp}'
+                  open(mp, 'w').write(mt.replace(old_m, new_m, 1))
+                  print(f'PATCHED {mp}: allowed volte_rx')
+          mic_c = 'raphael/kernel/bsd/dev/hakios.mic.c'
+          mct = open(mic_c).read()
+          old_u = 'PE_parse_boot_argn("ufs_write",&write,sizeof(write)) && !write &&'
+          assert old_u in mct, 'Expected ufs_write guard not found in hakios.mic.c'
+          mct = mct.replace(old_u, '(write || !write) &&', 1)
+          open(mic_c, 'w').write(mct)
+          print('PATCHED hakios.mic.c: allowed /dev/hakios-mic with ufs_write=1')
           PY
 
       - name: Check patch logs & build XNU kernel
