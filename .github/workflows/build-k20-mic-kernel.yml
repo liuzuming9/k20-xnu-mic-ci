@@ -74,7 +74,7 @@ jobs:
           # Minimal clean allowlist: build fix (001) + speaker (042, 097) +
           # WCD934x/SLIMbus mic stack (101..143). Explicitly EXCLUDES lab/bringup
           # patches 013/030/056..065 that disable cellular data or alter ufs_darwin_data!
-          ALLOW = {1, 42, 97, 101, 102, 109, 110, 112, 113, 138, 139, 140, 141, 142, 143}
+          ALLOW = {1, 42, 97, 101, 102, 109, 110, 112, 113, 115, 138, 139, 140, 141, 142, 143}
           patches = sorted(glob.glob(os.path.join(k20, 'p1', 'patches', '*.patch')))
           applied, skipped, failed = [], [], []
           for p in patches:
@@ -165,6 +165,7 @@ jobs:
               ('p1-mic-device.inc', 'hakios.mic.c', mic),
           ]:
               print(f'CHECK {name} contains {sym}: {sym in src}')
+          assert len(failed) == 0, f'Patches failed: {failed}'
           assert 'p1-slim.inc' in adsp and 'hakios_raphael_input_session' in adsp and 'p1-mic-device.inc' in mic, 'Mic patches did not apply!'
           PY
 
