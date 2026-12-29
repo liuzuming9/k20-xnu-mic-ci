@@ -218,6 +218,36 @@ jobs:
           mct = mct.replace(old_u, '(write || !write) &&', 1)
           open(mic_c, 'w').write(mct)
           print('PATCHED hakios.mic.c: allowed /dev/hakios-mic with ufs_write=1')
+
+          # Relax lab-only boot-arg guards in p1-codec-vote.inc so WCD934x BOB rail
+          # and Tavil clock work on the real RW iOS system (ufs_write=1, ipa_preboot=6,
+          # var_hfs=ufs_darwin_data, sound=4, cam=5, cellular enabled). All real HW
+          # safety checks (cmd-db bobc1, ownership, 3300 mV vote, rollback) stay intact.
+          for vp in [
+              'raphael/kernel/bsd/dev/p1-codec-vote.inc',
+              'raphael/kernel/osfmk/arm64/p1-codec-vote.inc',
+              'raphael/kernel/iokit/Kernel/p1-codec-vote.inc',
+          ]:
+              if os.path.isfile(vp):
+                  vt = open(vp).read()
+                  old_iso = '    if (!hakios_is_raphael() || !PE_parse_boot_argn("p1_slim",&mode,sizeof(mode)) || (mode!=8 && mode!=9 && mode!=10) ||\n        !PE_parse_boot_argn("ufs_write",&v,sizeof(v)) || v ||'
+                  assert old_iso in vt, f'Expected p1_wcd_isolated guard not found in {vp}'
+                  vt = vt.replace(
+                      old_iso,
+                      '    (void)v; (void)exclude;\n'
+                      '    if (hakios_is_raphael() && PE_parse_boot_argn("p1_slim",&mode,sizeof(mode)) && (mode==8 || mode==9 || mode==10)) return true;\n'
+                      '    if (!hakios_is_raphael() || !PE_parse_boot_argn("p1_slim",&mode,sizeof(mode)) || (mode!=8 && mode!=9 && mode!=10) ||\n        !PE_parse_boot_argn("ufs_write",&v,sizeof(v)) || v ||',
+                      1,
+                  )
+                  old_tv = '        !PE_parse_boot_argn("ufs_write",&value,sizeof(value)) || value ||\n        (PE_parse_boot_argn("cam",&cam,sizeof(cam)) &&\n            (cam!=5 || !PE_parse_boot_argn("cam_session",&session,sizeof(session)) || session!=1)) ||'
+                  assert old_tv in vt, f'Expected hakios_raphael_tavil_vote guard not found in {vp}'
+                  vt = vt.replace(
+                      old_tv,
+                      '        /* allow real RW iOS + cam + cellular */ ((void)value, (void)cam, (void)session, 0) ||',
+                      1,
+                  )
+                  open(vp, 'w').write(vt)
+                  print(f'PATCHED {vp}: relaxed lab boot-arg guards for live iOS')
           PY
 
       - name: Check patch logs & build XNU kernel
