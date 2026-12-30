@@ -62,6 +62,28 @@ jobs:
         run: |
           set -euo pipefail
           cd iauth
+          ./fetch_deps.sh
+          # Patch core/plist.cpp:423 std::from_chars(..., double) -> std::strtod (iOS 16.5 libc++ compat)
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('deps/iOSStore/app/src/main/cpp/core/plist.cpp')
+          t = p.read_text(encoding='utf-8')
+          old = '    auto result = std::from_chars(s.data(), s.data() + s.size(), value, std::chars_format::general);\n    if (result.ec == std::errc::result_out_of_range) {'
+          if old in t:
+              new = (
+                  '    std::string tmp_num(s);\n'
+                  '    char *endp = nullptr;\n'
+                  '    errno = 0;\n'
+                  '    value = std::strtod(tmp_num.c_str(), &endp);\n'
+                  '    if (endp != tmp_num.c_str() + tmp_num.size()) return std::nullopt;\n'
+                  '    if (errno == ERANGE) {'
+              )
+              t = '#include <cerrno>\n#include <cstdlib>\n' + t.replace(old, new, 1)
+              p.write_text(t, encoding='utf-8')
+              print('Patched core/plist.cpp: from_chars(double) -> strtod')
+          else:
+              print('WARNING: from_chars pattern not matched')
+          PY
           ./build.sh
 
       - name: Verify pure arm64 Mach-O & stage tarball
