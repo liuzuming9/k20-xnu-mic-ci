@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   build-iauth:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
       - name: Checkout ci repo (iauth_ext)
