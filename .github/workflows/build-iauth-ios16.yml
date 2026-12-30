@@ -44,6 +44,35 @@ jobs:
               assert t2 != t, f'Expected -arch arm64e in {fn}'
               p.write_text(t2, encoding='utf-8')
               print(f'Patched {fn}: -arch arm64e -> -arch arm64 ({t.count("-arch arm64e")} hits)')
+
+          # Late-Dec-2026 GSA fix from ianis58/iauth PR #1 (Derrors/iphone-control#466):
+          # send coherent Xcode app headers + Accept + X-Apple-I-SRL-NO during GSA provisioning
+          ap = Path('src/idroid_anisetted.mm')
+          at = ap.read_text(encoding='utf-8')
+          old_hdrs = (
+              '      @"User-Agent": [NSString stringWithUTF8String:kProvUserAgent],\n'
+              '      @"Content-Type": @"application/x-www-form-urlencoded",\n'
+              '      @"X-Mme-Device-Id": [NSString stringWithUTF8String:device_id_.c_str()],\n'
+              '      @"X-Apple-I-MD-LU": [NSString stringWithUTF8String:local_user_hash_.c_str()],\n'
+              '      @"X-MMe-Client-Info": [NSString stringWithUTF8String:kClientInfoGsa],\n'
+              '      @"X-Apple-Client-App-Name": @"Setup",\n'
+          )
+          new_hdrs = (
+              '      @"User-Agent": [NSString stringWithUTF8String:kProvUserAgent],\n'
+              '      @"Content-Type": @"application/x-www-form-urlencoded",\n'
+              '      @"Accept": @"text/x-xml-plist",\n'
+              '      @"X-Mme-Device-Id": [NSString stringWithUTF8String:device_id_.c_str()],\n'
+              '      @"X-Apple-I-MD-LU": [NSString stringWithUTF8String:local_user_hash_.c_str()],\n'
+              '      @"X-MMe-Client-Info": [NSString stringWithUTF8String:kClientInfoGsa],\n'
+              '      @"X-Apple-Client-App-Name": @"Xcode",\n'
+              '      @"X-Apple-I-Client-Bundle-Id": @"com.apple.dt.Xcode",\n'
+              '      @"X-Apple-App-Info": @"com.apple.gs.xcode.auth",\n'
+              '      @"X-Xcode-Version": @"27.0 (27A5218g)",\n'
+              '      @"X-Apple-I-SRL-NO": [NSString stringWithUTF8String:serial_number_.c_str()],\n'
+          )
+          assert old_hdrs in at, 'Expected gsa_headers_locked block in src/idroid_anisetted.mm'
+          ap.write_text(at.replace(old_hdrs, new_hdrs, 1), encoding='utf-8')
+          print('Patched src/idroid_anisetted.mm: Xcode provisioning headers + X-Apple-I-SRL-NO (PR #1)')
           PY
           # Verify no stray arm64e flags in build scripts
           ! grep -n -- '-arch arm64e' build_deps.sh build.sh
