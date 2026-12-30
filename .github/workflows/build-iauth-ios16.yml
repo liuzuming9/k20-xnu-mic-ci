@@ -79,8 +79,11 @@ jobs:
                   '    if (errno == ERANGE) {'
               )
               t = '#include <cerrno>\n#include <cstdlib>\n' + t.replace(old, new, 1)
+              old2 = '} else if (result.ec != std::errc() || result.ptr != s.data() + s.size()) {'
+              assert old2 in t, 'Expected result.ec else-if at plist.cpp:453'
+              t = t.replace(old2, '} else if (endp != tmp_num.c_str() + tmp_num.size()) {', 1)
               p.write_text(t, encoding='utf-8')
-              print('Patched core/plist.cpp: from_chars(double) -> strtod')
+              print('Patched core/plist.cpp: from_chars(double) -> strtod (both lines)')
           else:
               print('WARNING: from_chars pattern not matched')
           PY
