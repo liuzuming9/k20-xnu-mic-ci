@@ -11,6 +11,9 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
+      - name: Checkout ci repo (iauth_ext)
+        uses: actions/checkout@v4
+
       - name: Select Xcode & install cmake/ninja
         run: |
           set -euo pipefail
@@ -30,192 +33,12 @@ jobs:
           git clone --depth 1 https://github.com/tiann/iauth.git iauth
           echo "iauth HEAD: $(git -C iauth rev-parse HEAD)"
 
-      - name: Patch for pure arm64 (non-PAC) iOS 16.5
+      - name: Apply r63 iOS 16.5 + Zero-VM APNs + FairPlay auto-enroll + Self-2FA patches
         run: |
           set -euo pipefail
-          cd iauth
-          python3 - <<'PY'
-          from pathlib import Path
-          for fn in ('build_deps.sh', 'build.sh'):
-              p = Path(fn)
-              t = p.read_text(encoding='utf-8')
-              t2 = t.replace('-arch arm64e', '-arch arm64')
-              # Also prevent macOS 26/27 SDK auto-min bumping above 16.5
-              assert t2 != t, f'Expected -arch arm64e in {fn}'
-              p.write_text(t2, encoding='utf-8')
-              print(f'Patched {fn}: -arch arm64e -> -arch arm64 ({t.count("-arch arm64e")} hits)')
-
-          # Late-Dec-2026 GSA fix from ianis58/iauth PR #1 (Derrors/iphone-control#466):
-          # send coherent Xcode app headers + Accept + X-Apple-I-SRL-NO during GSA provisioning
-          ap = Path('src/idroid_anisetted.mm')
-          at = ap.read_text(encoding='utf-8')
-          old_hdrs = (
-              '      @"User-Agent": [NSString stringWithUTF8String:kProvUserAgent],\n'
-              '      @"Content-Type": @"application/x-www-form-urlencoded",\n'
-              '      @"X-Mme-Device-Id": [NSString stringWithUTF8String:device_id_.c_str()],\n'
-              '      @"X-Apple-I-MD-LU": [NSString stringWithUTF8String:local_user_hash_.c_str()],\n'
-              '      @"X-MMe-Client-Info": [NSString stringWithUTF8String:kClientInfoGsa],\n'
-              '      @"X-Apple-Client-App-Name": @"Setup",\n'
-          )
-          new_hdrs = (
-              '      @"User-Agent": [NSString stringWithUTF8String:kProvUserAgent],\n'
-              '      @"Content-Type": @"application/x-www-form-urlencoded",\n'
-              '      @"Accept": @"text/x-xml-plist",\n'
-              '      @"X-Mme-Device-Id": [NSString stringWithUTF8String:device_id_.c_str()],\n'
-              '      @"X-Apple-I-MD-LU": [NSString stringWithUTF8String:local_user_hash_.c_str()],\n'
-              '      @"X-MMe-Client-Info": [NSString stringWithUTF8String:kClientInfoGsa],\n'
-              '      @"X-Apple-Client-App-Name": @"Xcode",\n'
-              '      @"X-Apple-I-Client-Bundle-Id": @"com.apple.dt.Xcode",\n'
-              '      @"X-Apple-App-Info": @"com.apple.gs.xcode.auth",\n'
-              '      @"X-Xcode-Version": @"27.0 (27A5218g)",\n'
-              '      @"X-Apple-I-SRL-NO": [NSString stringWithUTF8String:serial_number_.c_str()],\n'
-          )
-          assert old_hdrs in at, 'Expected gsa_headers_locked block in src/idroid_anisetted.mm'
-          at = at.replace(old_hdrs, new_hdrs, 1)
-          # Use zh_CN / zh-CN locale so Apple 2FA verification UI & prompts render in Simplified Chinese
-          assert at.count('@"X-Apple-Locale": @"en_US"') == 2
-          assert at.count('@"Accept-Language": @"en-US"') == 1
-          assert at.count('@"Accept-Language": @"en"') == 5
-          at = at.replace('@"X-Apple-Locale": @"en_US"', '@"X-Apple-Locale": @"zh_CN"')
-          at = at.replace('@"Accept-Language": @"en-US"', '@"Accept-Language": @"zh-CN"')
-          at = at.replace('@"Accept-Language": @"en"', '@"Accept-Language": @"zh-CN"')
-          ap.write_text(at, encoding='utf-8')
-          print('Patched src/idroid_anisetted.mm: Xcode provisioning headers + zh_CN/zh-CN locale')
-
-          # iOS 16.5 AppStore purchase diagnostics + StoreKitUIService injection
-          cp = Path('src/auth_compat.mm')
-          ct = cp.read_text(encoding='utf-8')
-
-          old_auth_fn = 'static id hook_ams_auth_perform(id self, SEL _cmd) {\n'
-          new_auth_fn = (
-              'static id hook_ams_auth_perform(id self, SEL _cmd) {\n'
-              '  if (g_is_store_proc) {\n'
-              '    id req = [self respondsToSelector:sel_registerName("request")]\n'
-              '        ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("request")) : nil;\n'
-              '    id opts = (req && [req respondsToSelector:sel_registerName("options")])\n'
-              '        ? ((id (*)(id, SEL))objc_msgSend)(req, sel_registerName("options")) : nil;\n'
-              '    NSInteger at = (opts && [opts respondsToSelector:sel_registerName("authenticationType")])\n'
-              '        ? ((NSInteger (*)(id, SEL))objc_msgSend)(opts, sel_registerName("authenticationType")) : -1;\n'
-              '    logf("AMSAuthenticateTask START proc=%s req=%d authType=%ld", g_proc, req != nil ? 1 : 0, (long)at);\n'
-              '  }\n'
-          )
-          assert ct.count(old_auth_fn) == 1
-          ct = ct.replace(old_auth_fn, new_auth_fn, 1)
-
-          old_ppt_hook = '        added += hook_method("PerformPurchaseTask", "handleAuthenticateRequest:purchase:purchaseQueue:completion:", false, (IMP)hook_ppt_auth, (IMP*)&orig_ppt_auth);\n'
-          extra_helpers = (
-              'static void (*orig_prep_purchase_main)(id, SEL) = nullptr;\n'
-              'static void hook_prep_purchase_main(id self, SEL _cmd) {\n'
-              '  logf("PreparePurchaseTask main START");\n'
-              '  if (orig_prep_purchase_main) orig_prep_purchase_main(self, _cmd);\n'
-              '  logf("PreparePurchaseTask main END");\n'
-              '}\n'
-              'static void (*orig_purchase_req_main)(id, SEL) = nullptr;\n'
-              'static void hook_purchase_req_main(id self, SEL _cmd) {\n'
-              '  logf("PurchaseRequestTask main START");\n'
-              '  if (orig_purchase_req_main) orig_purchase_req_main(self, _cmd);\n'
-              '  logf("PurchaseRequestTask main END");\n'
-              '}\n'
-              'static void (*orig_ppt_main)(id, SEL) = nullptr;\n'
-              'static void hook_ppt_main(id self, SEL _cmd) {\n'
-              '  logf("PerformPurchaseTask main START");\n'
-              '  if (orig_ppt_main) orig_ppt_main(self, _cmd);\n'
-              '  logf("PerformPurchaseTask main END");\n'
-              '}\n'
-              'static void (*orig_ppt_auth2)(id, SEL, id, id) = nullptr;\n'
-              'static void hook_ppt_auth2(id self, SEL _cmd, id req, id comp) {\n'
-              '  logf("PerformPurchaseTask handleAuth2 START req=%d", req != nil ? 1 : 0);\n'
-              '  if (comp) {\n'
-              '    void (^origC)(id, id) = [(void (^)(id, id))comp copy];\n'
-              '    void (^w)(id, id) = ^(id r, id e) {\n'
-              '      g_last_auth_done_ms.store(monotonic_ms(), std::memory_order_release);\n'
-              '      logf("PerformPurchaseTask handleAuth2 DONE res=%d err=%s", r != nil ? 1 : 0, describe_error_brief(e).UTF8String ?: "nil:0");\n'
-              '      origC(r, e);\n'
-              '    };\n'
-              '    if (orig_ppt_auth2) orig_ppt_auth2(self, _cmd, req, w);\n'
-              '    return;\n'
-              '  }\n'
-              '  if (orig_ppt_auth2) orig_ppt_auth2(self, _cmd, req, comp);\n'
-              '}\n'
-              'static void (*orig_ppt_auth_rh)(id, SEL, id, id) = nullptr;\n'
-              'static void hook_ppt_auth_rh(id self, SEL _cmd, id req, id comp) {\n'
-              '  logf("PerformPurchaseTask handleAuthRH START req=%d", req != nil ? 1 : 0);\n'
-              '  if (comp) {\n'
-              '    void (^origC)(id, id) = [(void (^)(id, id))comp copy];\n'
-              '    void (^w)(id, id) = ^(id r, id e) {\n'
-              '      g_last_auth_done_ms.store(monotonic_ms(), std::memory_order_release);\n'
-              '      logf("PerformPurchaseTask handleAuthRH DONE res=%d err=%s", r != nil ? 1 : 0, describe_error_brief(e).UTF8String ?: "nil:0");\n'
-              '      origC(r, e);\n'
-              '    };\n'
-              '    if (orig_ppt_auth_rh) orig_ppt_auth_rh(self, _cmd, req, w);\n'
-              '    return;\n'
-              '  }\n'
-              '  if (orig_ppt_auth_rh) orig_ppt_auth_rh(self, _cmd, req, comp);\n'
-              '}\n'
-              'static void (*orig_ppt_dlg2)(id, SEL, id, id) = nullptr;\n'
-              'static void hook_ppt_dlg2(id self, SEL _cmd, id req, id comp) {\n'
-              '  logf("PerformPurchaseTask handleDlg2 START %s", describe_dialog_request(req).UTF8String ?: "nil");\n'
-              '  if (orig_ppt_dlg2) orig_ppt_dlg2(self, _cmd, req, comp);\n'
-              '}\n'
-              'static void (*orig_ppt_dlg_rh)(id, SEL, id, id) = nullptr;\n'
-              'static void hook_ppt_dlg_rh(id self, SEL _cmd, id req, id comp) {\n'
-              '  logf("PerformPurchaseTask handleDlgRH START %s", describe_dialog_request(req).UTF8String ?: "nil");\n'
-              '  if (orig_ppt_dlg_rh) orig_ppt_dlg_rh(self, _cmd, req, comp);\n'
-              '}\n'
-              'static void (*orig_ak_auth_ctx)(id, SEL, id, id) = nullptr;\n'
-              'static void hook_ak_auth_ctx(id self, SEL _cmd, id ctx, id comp) {\n'
-              '  NSString* svc = (ctx && [ctx respondsToSelector:sel_registerName("serviceType")])\n'
-              '      ? [NSString stringWithFormat:@"%ld", (long)((NSInteger (*)(id, SEL))objc_msgSend)(ctx, sel_registerName("serviceType"))] : @"?";\n'
-              '  logf("AKAuthController authenticateWithContext START proc=%s svc=%s", g_proc, svc.UTF8String ?: "?");\n'
-              '  if (comp) {\n'
-              '    void (^origC)(id, id) = [(void (^)(id, id))comp copy];\n'
-              '    void (^w)(id, id) = ^(id r, id e) {\n'
-              '      NSString* ed = [e isKindOfClass:[NSError class]] ? describe_error_brief(e) : @"nil:0";\n'
-              '      logf("AKAuthController authenticateWithContext DONE proc=%s hasRes=%d err=%s", g_proc, r != nil ? 1 : 0, ed.UTF8String ?: "nil:0");\n'
-              '      origC(r, e);\n'
-              '    };\n'
-              '    if (orig_ak_auth_ctx) orig_ak_auth_ctx(self, _cmd, ctx, w);\n'
-              '    return;\n'
-              '  }\n'
-              '  if (orig_ak_auth_ctx) orig_ak_auth_ctx(self, _cmd, ctx, comp);\n'
-              '}\n'
-          )
-          assert ct.count(old_auth_fn.replace('static id hook_ams_auth_perform(id self, SEL _cmd) {\n', new_auth_fn)) == 1
-          # Insert extra_helpers right before hook_ams_auth_perform
-          ct = ct.replace('static id (*orig_ams_auth_perform)(id, SEL) = nullptr;\n', extra_helpers + 'static id (*orig_ams_auth_perform)(id, SEL) = nullptr;\n', 1)
-          new_ppt_hooks = (
-              old_ppt_hook
-              + '        added += hook_method("PerformPurchaseTask", "main", false, (IMP)hook_ppt_main, (IMP*)&orig_ppt_main);\n'
-              + '        added += hook_method("PreparePurchaseTask", "main", false, (IMP)hook_prep_purchase_main, (IMP*)&orig_prep_purchase_main);\n'
-              + '        added += hook_method("PurchaseRequestTask", "main", false, (IMP)hook_purchase_req_main, (IMP*)&orig_purchase_req_main);\n'
-              + '        added += hook_method("PerformPurchaseTask", "handleAuthenticateRequest:completion:", false, (IMP)hook_ppt_auth2, (IMP*)&orig_ppt_auth2);\n'
-              + '        added += hook_method("PerformPurchaseTask", "handleAuthenticateRequest:resultHandler:", false, (IMP)hook_ppt_auth_rh, (IMP*)&orig_ppt_auth_rh);\n'
-              + '        added += hook_method("PerformPurchaseTask", "handleDialogRequest:completion:", false, (IMP)hook_ppt_dlg2, (IMP*)&orig_ppt_dlg2);\n'
-              + '        added += hook_method("PerformPurchaseTask", "handleDialogRequest:resultHandler:", false, (IMP)hook_ppt_dlg_rh, (IMP*)&orig_ppt_dlg_rh);\n'
-          )
-          assert ct.count(old_ppt_hook) == 1
-          ct = ct.replace(old_ppt_hook, new_ppt_hooks, 1)
-          old_ak_anchor = '    added += hook_method("AMSAuthenticateTask", "performAuthentication", false, (IMP)hook_ams_auth_perform, (IMP*)&orig_ams_auth_perform);\n'
-          assert ct.count(old_ak_anchor) >= 1
-          # Hook AKAppleIDAuthenticationController right after PerformPurchaseTask/AMSAuthenticateTask in non-accountsd branch
-          ct = ct.replace(
-              '      added += hook_method("AMSAuthenticateTask", "performAuthentication", false, (IMP)hook_ams_auth_perform, (IMP*)&orig_ams_auth_perform);\n',
-              '      added += hook_method("AMSAuthenticateTask", "performAuthentication", false, (IMP)hook_ams_auth_perform, (IMP*)&orig_ams_auth_perform);\n'
-              '      added += hook_method("AKAppleIDAuthenticationController", "authenticateWithContext:completion:", false, (IMP)hook_ak_auth_ctx, (IMP*)&orig_ak_auth_ctx);\n',
-          )
-          old_auth_procs = '      "AuthKitUIService", "AuthenticationServicesUI", "AuthorizationPromptService",'
-          new_auth_procs = '      "AuthKitUIService", "AuthenticationServicesUI", "AuthorizationPromptService", "StoreKitUIService",'
-          assert ct.count(old_auth_procs) == 1
-          ct = ct.replace(old_auth_procs, new_auth_procs, 1)
-          old_baa = '                      strcmp(g_proc, "AuthorizationPromptService") == 0;'
-          new_baa = '                      strcmp(g_proc, "AuthorizationPromptService") == 0 ||\n                      strcmp(g_proc, "StoreKitUIService") == 0;'
-          assert ct.count(old_baa) == 1
-          ct = ct.replace(old_baa, new_baa, 1)
-          cp.write_text(ct, encoding='utf-8')
-          print('Patched src/auth_compat.mm: iOS 16.5 purchase hooks + AKAuthController log + StoreKitUIService')
-          PY
-          # Verify no stray arm64e flags in build scripts
-          ! grep -n -- '-arch arm64e' build_deps.sh build.sh
+          cp iauth_ext/rw_apns_crypto.h iauth_ext/redwood_fp_enroll.h iauth_ext/redwood_fp_enroll_assets.h iauth_ext/redwood_fp_enroll.cpp iauth/src/
+          python3 iauth_ext/patch_r63_iauth.py iauth
+          ! grep -n -- '-arch arm64e' iauth/build_deps.sh iauth/build.sh
 
       - name: Cache third-party deps
         uses: actions/cache@v4
@@ -232,7 +55,6 @@ jobs:
           set -euo pipefail
           cd iauth
           ./fetch_deps.sh
-          # Patch core/plist.cpp:423 std::from_chars(..., double) -> std::strtod (iOS 16.5 libc++ compat)
           python3 - <<'PY'
           from pathlib import Path
           p = Path('deps/iOSStore/app/src/main/cpp/core/plist.cpp')
@@ -252,7 +74,7 @@ jobs:
               assert old2 in t, 'Expected result.ec else-if at plist.cpp:453'
               t = t.replace(old2, '} else if (endp != tmp_num.c_str() + tmp_num.size()) {', 1)
               p.write_text(t, encoding='utf-8')
-              print('Patched core/plist.cpp: from_chars(double) -> strtod (both lines)')
+              print('Patched core/plist.cpp: from_chars(double) -> strtod')
           else:
               print('WARNING: from_chars pattern not matched')
           PY
