@@ -1091,6 +1091,37 @@ static bool ani_contains_ci(const std::string& hay, const char* needle) {
         '    } else if (method == "POST" && path == "/v1/configurator/acquire") {\n',
         "ani new routes",
     )
+    # r66: avoid first-tap race when configurator_auth is already in flight
+    at = rep1(
+        at,
+        '    ConfiguratorSession savedSess;\n'
+        '    {\n'
+        '      std::lock_guard<std::mutex> lk(mu_);\n'
+        '      guid = store_guid_;\n'
+        '      from_hex(store_guid_, hw6);\n'
+        '      savedSess = cfg_session_;\n'
+        '    }\n',
+        '    ConfiguratorSession savedSess;\n'
+        '    {\n'
+        '      std::lock_guard<std::mutex> lk(mu_);\n'
+        '      guid = store_guid_;\n'
+        '      from_hex(store_guid_, hw6);\n'
+        '      savedSess = cfg_session_;\n'
+        '    }\n'
+        '    if (!savedSess.valid() && cfg_auth_running_.load() > 0) {\n'
+        '      logf("CFG    waiting for in-flight Configurator session before acquire...");\n'
+        '      for (int wi = 0; wi < 60 && cfg_auth_running_.load() > 0; ++wi) {\n'
+        '        usleep(250000);\n'
+        '        std::lock_guard<std::mutex> lk(mu_);\n'
+        '        if (cfg_session_.valid()) { savedSess = cfg_session_; break; }\n'
+        '      }\n'
+        '      if (!savedSess.valid()) {\n'
+        '        std::lock_guard<std::mutex> lk(mu_);\n'
+        '        savedSess = cfg_session_;\n'
+        '      }\n'
+        '    }\n',
+        "ani wait for in-flight cfg_session",
+    )
     ap.write_text(at, encoding="utf-8")
     print("Patched src/idroid_anisetted.mm")
 
@@ -1508,10 +1539,20 @@ static bool ani_contains_ci(const std::string& hay, const char* needle) {
 static char kCfgAuthAssocKey = 0;
 static char kStoreTraceLoggedKey = 0;
 
-static id ams16_prepare_and_trace(id req, NSData* __autoreleasing* outCfgAuth) {
+static void ams16_copy_assoc(id src, id dst) {
+  if (!src || !dst || src == dst) return;
+  id logged = objc_getAssociatedObject(src, &kStoreTraceLoggedKey);
+  if (logged) objc_setAssociatedObject(dst, &kStoreTraceLoggedKey, logged, OBJC_ASSOCIATION_RETAIN);
+  id cfg = objc_getAssociatedObject(src, &kCfgAuthAssocKey);
+  if (cfg) objc_setAssociatedObject(dst, &kCfgAuthAssocKey, cfg, OBJC_ASSOCIATION_COPY);
+}
+
+static id ams16_prepare_and_trace(id req, NSData* __autoreleasing* outCfgAuth, bool alreadyLogged = false) {
   NSData* cfgAuthBody = extract_configurator_auth_payload(req);
   if (outCfgAuth) *outCfgAuth = cfgAuthBody;
+  bool wasLogged = alreadyLogged || (req && objc_getAssociatedObject(req, &kStoreTraceLoggedKey) != nil);
   id effReq = rewrite_store_request(req);
+  if (effReq != req) ams16_copy_assoc(req, effReq);
   if (g_is_appstored) dd_capture_request(effReq);
   if ([effReq isKindOfClass:[NSURLRequest class]]) {
     NSURLRequest* ur = (NSURLRequest*)effReq;
@@ -1522,7 +1563,7 @@ static id ams16_prepare_and_trace(id req, NSData* __autoreleasing* outCfgAuth) {
                       ![host hasPrefix:@"bag."] &&
                       ![host hasPrefix:@"init."] &&
                       ![path containsString:@"/bag."];
-    if (want_trace && !objc_getAssociatedObject(effReq, &kStoreTraceLoggedKey)) {
+    if (want_trace && !wasLogged && !objc_getAssociatedObject(effReq, &kStoreTraceLoggedKey)) {
       NSString* ct = [ur valueForHTTPHeaderField:@"Content-Type"] ?: @"none";
       NSString* ua = [ur valueForHTTPHeaderField:@"User-Agent"] ?: @"none";
       NSString* sigHdr = [ur valueForHTTPHeaderField:@"X-Apple-ActionSignature"];
@@ -1554,7 +1595,9 @@ static id ams16_prepare_and_trace(id req, NSData* __autoreleasing* outCfgAuth) {
            ckNames.UTF8String ?: "none",
            ua.UTF8String ?: "none", hkeys.UTF8String ?: "none",
            static_cast<unsigned long>(bd.length), bkeys.UTF8String ?: "none");
-      objc_setAssociatedObject(effReq, &kStoreTraceLoggedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+      objc_setAssociatedObject(effReq, &kStoreTraceLoggedKey, @YES, OBJC_ASSOCIATION_RETAIN);
+    } else if (wasLogged) {
+      objc_setAssociatedObject(effReq, &kStoreTraceLoggedKey, @YES, OBJC_ASSOCIATION_RETAIN);
     }
   }
   return effReq;
@@ -1562,14 +1605,16 @@ static id ams16_prepare_and_trace(id req, NSData* __autoreleasing* outCfgAuth) {
 
 static id (*orig_ams16_prep)(id, SEL, id, id, NSError**) = nullptr;
 static id hook_ams16_prep(id self, SEL _cmd, id req, id props, NSError** errOut) {
+  if (g_is_appstored) g_appstored_stage.store("ams16_prep", std::memory_order_release);
   NSData* cfgAuth = nil;
   id effReq = ams16_prepare_and_trace(req, &cfgAuth);
+  bool wasLogged = (effReq && objc_getAssociatedObject(effReq, &kStoreTraceLoggedKey) != nil);
   id out = orig_ams16_prep ? orig_ams16_prep(self, _cmd, effReq, props, errOut) : effReq;
   if (out && [out isKindOfClass:[NSURLRequest class]]) {
-    id eff2 = ams16_prepare_and_trace(out, cfgAuth ? nullptr : &cfgAuth);
+    id eff2 = ams16_prepare_and_trace(out, cfgAuth ? nullptr : &cfgAuth, wasLogged);
     if (eff2) out = eff2;
     if (cfgAuth.length > 0) {
-      objc_setAssociatedObject(out, &kCfgAuthAssocKey, cfgAuth, OBJC_ASSOCIATION_COPY_NONATOMIC);
+      objc_setAssociatedObject(out, &kCfgAuthAssocKey, cfgAuth, OBJC_ASSOCIATION_COPY);
     }
   }
   return out;
@@ -1577,28 +1622,31 @@ static id hook_ams16_prep(id self, SEL _cmd, id req, id props, NSError** errOut)
 
 static id (*orig_ams16_dt_sig)(id, SEL, id, unsigned long long, id) = nullptr;
 static id hook_ams16_dt_sig(id self, SEL _cmd, id req, unsigned long long sp, id comp) {
+  if (g_is_appstored) g_appstored_stage.store("ams16_dt_sig", std::memory_order_release);
   NSData* cfgAuth = nil;
   id effReq = ams16_prepare_and_trace(req, &cfgAuth);
   id task = orig_ams16_dt_sig ? orig_ams16_dt_sig(self, _cmd, effReq, sp, comp) : nil;
   if (task && cfgAuth.length > 0) {
-    objc_setAssociatedObject(task, &kCfgAuthAssocKey, cfgAuth, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    objc_setAssociatedObject(task, &kCfgAuthAssocKey, cfgAuth, OBJC_ASSOCIATION_COPY);
   }
   return task;
 }
 
 static id (*orig_ams16_dt)(id, SEL, id, id) = nullptr;
 static id hook_ams16_dt(id self, SEL _cmd, id req, id comp) {
+  if (g_is_appstored) g_appstored_stage.store("ams16_dt", std::memory_order_release);
   NSData* cfgAuth = nil;
   id effReq = ams16_prepare_and_trace(req, &cfgAuth);
   id task = orig_ams16_dt ? orig_ams16_dt(self, _cmd, effReq, comp) : nil;
   if (task && cfgAuth.length > 0) {
-    objc_setAssociatedObject(task, &kCfgAuthAssocKey, cfgAuth, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    objc_setAssociatedObject(task, &kCfgAuthAssocKey, cfgAuth, OBJC_ASSOCIATION_COPY);
   }
   return task;
 }
 
 static void (*orig_ams16_complete)(id, SEL, id, id, id) = nullptr;
 static void hook_ams16_complete(id self, SEL _cmd, id task, id decodedObj, id error) {
+  if (g_is_appstored) g_appstored_stage.store("ams16_complete", std::memory_order_release);
   NSURLRequest* req = (task && [task respondsToSelector:sel_registerName("currentRequest")])
       ? ((NSURLRequest* (*)(id, SEL))objc_msgSend)(task, sel_registerName("currentRequest")) : nil;
   if (!req && task && [task respondsToSelector:sel_registerName("originalRequest")]) {
@@ -1701,8 +1749,349 @@ static void hook_ams16_complete(id self, SEL _cmd, id task, id decodedObj, id er
         '      added += hook_method("AMSURLSession", "dataTaskWithRequest:completionHandler:", false, (IMP)hook_ams16_dt, (IMP*)&orig_ams16_dt);\n'
         '      added += hook_method("AMSURLSession", "_completeTask:decodedObject:error:", false, (IMP)hook_ams16_complete, (IMP*)&orig_ams16_complete);',
     )
+    # r66: appstored crash breadcrumb logger + async-signal-safe fault reporter
+    appstored_crash_code = r'''
+static std::atomic<const char*> g_appstored_stage{"init"};
+static char g_crash_log_path[256] = "";
+static uintptr_t g_crash_self_base = 0;
+static uintptr_t g_crash_exe_base = 0;
+static NSUncaughtExceptionHandler* g_prev_exc_handler = nullptr;
+static struct sigaction g_prev_sa_segv{}, g_prev_sa_bus{}, g_prev_sa_abrt{}, g_prev_sa_ill{}, g_prev_sa_trap{};
+
+static size_t crash_u64_hex(char* buf, uint64_t v) {
+  static const char kHex[] = "0123456789abcdef";
+  char tmp[16];
+  int n = 0;
+  if (v == 0) { buf[0] = '0'; return 1; }
+  while (v > 0 && n < 16) { tmp[n++] = kHex[v & 0xfu]; v >>= 4; }
+  for (int i = 0; i < n; ++i) buf[i] = tmp[n - 1 - i];
+  return static_cast<size_t>(n);
+}
+
+static size_t crash_i32_dec(char* buf, int32_t v) {
+  if (v == 0) { buf[0] = '0'; return 1; }
+  size_t pos = 0;
+  uint32_t u = 0;
+  if (v < 0) { buf[pos++] = '-'; u = static_cast<uint32_t>(-static_cast<int64_t>(v)); }
+  else { u = static_cast<uint32_t>(v); }
+  char tmp[12];
+  int n = 0;
+  while (u > 0 && n < 12) { tmp[n++] = static_cast<char>('0' + (u % 10u)); u /= 10u; }
+  for (int i = 0; i < n; ++i) buf[pos++] = tmp[n - 1 - i];
+  return pos;
+}
+
+static void crash_append(char* buf, size_t* off, size_t cap, const char* s) {
+  if (!s) return;
+  while (*s && *off + 1 < cap) buf[(*off)++] = *s++;
+}
+
+static void appstored_signal_handler(int sig, siginfo_t* si, void* uctx) {
+  if (g_crash_log_path[0]) {
+    int fd = open(g_crash_log_path, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd >= 0) {
+      char buf[512];
+      size_t off = 0;
+      const char* stage = g_appstored_stage.load(std::memory_order_acquire);
+      crash_append(buf, &off, sizeof(buf), "[CRASH] [appstored:");
+      off += crash_i32_dec(buf + off, static_cast<int32_t>(getpid()));
+      crash_append(buf, &off, sizeof(buf), "] sig=");
+      off += crash_i32_dec(buf + off, sig);
+      crash_append(buf, &off, sizeof(buf), " code=");
+      off += crash_i32_dec(buf + off, si ? si->si_code : 0);
+      crash_append(buf, &off, sizeof(buf), " addr=0x");
+      off += crash_u64_hex(buf + off, si ? reinterpret_cast<uintptr_t>(si->si_addr) : 0ULL);
+#if defined(__aarch64__) && defined(__APPLE__)
+      uint64_t pc = 0, lr = 0;
+      if (uctx) {
+        ucontext_t* uc = static_cast<ucontext_t*>(uctx);
+        if (uc->uc_mcontext) {
+          pc = static_cast<uint64_t>(uc->uc_mcontext->__ss.__pc);
+          lr = static_cast<uint64_t>(uc->uc_mcontext->__ss.__lr);
+        }
+      }
+      crash_append(buf, &off, sizeof(buf), " pc=0x");
+      off += crash_u64_hex(buf + off, pc);
+      crash_append(buf, &off, sizeof(buf), " lr=0x");
+      off += crash_u64_hex(buf + off, lr);
+#else
+      (void)uctx;
+#endif
+      crash_append(buf, &off, sizeof(buf), " exe=0x");
+      off += crash_u64_hex(buf + off, static_cast<uint64_t>(g_crash_exe_base));
+      crash_append(buf, &off, sizeof(buf), " self=0x");
+      off += crash_u64_hex(buf + off, static_cast<uint64_t>(g_crash_self_base));
+      crash_append(buf, &off, sizeof(buf), " stage=");
+      crash_append(buf, &off, sizeof(buf), stage ? stage : "?");
+      crash_append(buf, &off, sizeof(buf), "\n");
+      (void)write(fd, buf, off);
+      close(fd);
+    }
+  }
+  const struct sigaction* prev = nullptr;
+  if (sig == SIGSEGV) prev = &g_prev_sa_segv;
+  else if (sig == SIGBUS) prev = &g_prev_sa_bus;
+  else if (sig == SIGABRT) prev = &g_prev_sa_abrt;
+  else if (sig == SIGILL) prev = &g_prev_sa_ill;
+  else if (sig == SIGTRAP) prev = &g_prev_sa_trap;
+  if (prev && (prev->sa_flags & SA_SIGINFO) && prev->sa_sigaction) {
+    prev->sa_sigaction(sig, si, uctx);
+  } else if (prev && prev->sa_handler && prev->sa_handler != SIG_DFL && prev->sa_handler != SIG_IGN) {
+    prev->sa_handler(sig);
+  } else {
+    signal(sig, SIG_DFL);
+    raise(sig);
+  }
+}
+
+static void appstored_uncaught_exception(NSException* exc) {
+  const char* stage = g_appstored_stage.load(std::memory_order_acquire);
+  logf("[CRASH] NSException name=%s reason=%s stage=%s",
+       exc.name.UTF8String ?: "?", exc.reason.UTF8String ?: "?", stage ? stage : "?");
+  if (g_prev_exc_handler) g_prev_exc_handler(exc);
+}
+
+static void install_appstored_crash_logger() {
+  strlcpy(g_crash_log_path, log_path(), sizeof(g_crash_log_path));
+  Dl_info dli{};
+  if (dladdr(reinterpret_cast<const void*>(&appstored_signal_handler), &dli)) {
+    g_crash_self_base = reinterpret_cast<uintptr_t>(dli.dli_fbase);
+  }
+  g_crash_exe_base = reinterpret_cast<uintptr_t>(_dyld_get_image_header(0));
+  g_prev_exc_handler = NSGetUncaughtExceptionHandler();
+  NSSetUncaughtExceptionHandler(appstored_uncaught_exception);
+  struct sigaction sa{};
+  sa.sa_sigaction = appstored_signal_handler;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+  sigaction(SIGSEGV, &sa, &g_prev_sa_segv);
+  sigaction(SIGBUS, &sa, &g_prev_sa_bus);
+  sigaction(SIGABRT, &sa, &g_prev_sa_abrt);
+  sigaction(SIGILL, &sa, &g_prev_sa_ill);
+  sigaction(SIGTRAP, &sa, &g_prev_sa_trap);
+  logf("appstored crash tracer active (exe=0x%lx self=0x%lx)",
+       static_cast<unsigned long>(g_crash_exe_base),
+       static_cast<unsigned long>(g_crash_self_base));
+}
+
+static bool hook_method_checked(const char* cls_name, const char* sel_name, bool is_class_method,
+                                IMP replacement, IMP* orig_out, const char* expected_prefix) {
+  Class cls = objc_getClass(cls_name);
+  if (!cls) return false;
+  SEL sel = sel_registerName(sel_name);
+  Method m = is_class_method ? class_getClassMethod(cls, sel) : class_getInstanceMethod(cls, sel);
+  if (!m) return false;
+  const char* enc = method_getTypeEncoding(m) ?: "";
+  if (method_getImplementation(m) == replacement) return false;
+  if (expected_prefix && expected_prefix[0] && strcmp(enc, expected_prefix) != 0) {
+    logf("HOOK_SKIP_ABI %s[%s %s] got=%s want=%s",
+         is_class_method ? "+" : "-", cls_name, sel_name, enc, expected_prefix);
+    return false;
+  }
+  bool ok = hook_method(cls_name, sel_name, is_class_method, replacement, orig_out);
+  if (ok) {
+    logf("HOOK_ABI %s[%s %s] enc=%s",
+         is_class_method ? "+" : "-", cls_name, sel_name, enc);
+  }
+  return ok;
+}
+'''
+    ct = rep1(
+        ct,
+        '#include <sys/time.h>\n',
+        '#include <signal.h>\n#include <sys/time.h>\n#include <sys/ucontext.h>\n',
+        "auth_compat signal/ucontext include",
+    )
+    ct = rep1(
+        ct,
+        'bool hook_method(const char* cls_name, const char* sel_name, bool is_class_method,\n'
+        '                 IMP replacement, IMP* orig_out) {\n',
+        appstored_crash_code + '\nbool hook_method(const char* cls_name, const char* sel_name, bool is_class_method,\n'
+        '                 IMP replacement, IMP* orig_out) {\n',
+        "auth_compat appstored crash logger",
+    )
+    # Wait: hook_method is called inside hook_method_checked above, so forward-declare hook_method!
+    ct = ct.replace(
+        appstored_crash_code + '\nbool hook_method(',
+        'bool hook_method(const char* cls_name, const char* sel_name, bool is_class_method, IMP replacement, IMP* orig_out);\n'
+        + appstored_crash_code + '\nbool hook_method(',
+        1,
+    )
+    ct = rep1(
+        ct,
+        '  if (g_is_appstored && dd_is_store_buy_host(host) && dd_is_buy_path(path)) {\n'
+        '    NSMutableURLRequest* mreq = [urlReq mutableCopy];\n'
+        '    if (!mreq) return req;\n'
+        '    [mreq setValue:kMacStoreBuyUA forHTTPHeaderField:@"User-Agent"];\n'
+        '    [mreq setValue:nil forHTTPHeaderField:@"X-Apple-TA-Device"];\n'
+        '    [mreq setValue:nil forHTTPHeaderField:@"X-Apple-TA-OS-Version"];\n'
+        '    logf("rewrite POST %s User-Agent -> MacAppStore (dt:1)", path.UTF8String ?: "/");\n'
+        '    rewrite_buy_as_redownload(mreq);\n'
+        '    return mreq;\n'
+        '  }\n',
+        '  if (g_is_appstored && dd_is_store_buy_host(host) && dd_is_buy_path(path)) {\n'
+        '    NSString* curUA = [urlReq valueForHTTPHeaderField:@"User-Agent"];\n'
+        '    bool hasTA = ([urlReq valueForHTTPHeaderField:@"X-Apple-TA-Device"] != nil ||\n'
+        '                  [urlReq valueForHTTPHeaderField:@"X-Apple-TA-OS-Version"] != nil);\n'
+        '    bool needRdl = false;\n'
+        '    pthread_mutex_lock(&g_redownload_mu);\n'
+        '    needRdl = (g_redownload_since.count > 0);\n'
+        '    pthread_mutex_unlock(&g_redownload_mu);\n'
+        '    if ([curUA isEqualToString:kMacStoreBuyUA] && !hasTA && !needRdl) {\n'
+        '      return req;\n'
+        '    }\n'
+        '    NSMutableURLRequest* mreq = [urlReq mutableCopy];\n'
+        '    if (!mreq) return req;\n'
+        '    if (![curUA isEqualToString:kMacStoreBuyUA] || hasTA) {\n'
+        '      [mreq setValue:kMacStoreBuyUA forHTTPHeaderField:@"User-Agent"];\n'
+        '      [mreq setValue:nil forHTTPHeaderField:@"X-Apple-TA-Device"];\n'
+        '      [mreq setValue:nil forHTTPHeaderField:@"X-Apple-TA-OS-Version"];\n'
+        '      logf("rewrite POST %s User-Agent -> MacAppStore (dt:1)", path.UTF8String ?: "/");\n'
+        '    }\n'
+        '    if (needRdl) rewrite_buy_as_redownload(mreq);\n'
+        '    return mreq;\n'
+        '  }\n',
+        "auth_compat dedup buyProduct rewrite",
+    )
+    ct = rep1(
+        ct,
+        '              if (!isSignInReq && sessionMissing && store_password_just_entered() &&\n'
+        '                  wait_for_configurator_session()) {\n',
+        '              if (!isSignInReq && sessionMissing &&\n'
+        '                  wait_for_configurator_session()) {\n',
+        "auth_compat first-tap configurator wait",
+    )
+    ct = rep1(
+        ct,
+        'static void hook_import_purchase_main(id self, SEL _cmd) {\n'
+        '  id items = get_ivar_obj(self, "_storeItems");\n'
+        '  unsigned long cnt = [items isKindOfClass:[NSArray class]] ? static_cast<unsigned long>([(NSArray*)items count]) : 0UL;\n'
+        '  logf("PurchaseImportTask main items=%lu", cnt);\n'
+        '  if (orig_import_purchase_main) orig_import_purchase_main(self, _cmd);\n'
+        '}\n',
+        'static void hook_import_purchase_main(id self, SEL _cmd) {\n'
+        '  g_appstored_stage.store("import_purchase_start", std::memory_order_release);\n'
+        '  id items = get_ivar_obj(self, "_storeItems");\n'
+        '  unsigned long cnt = [items isKindOfClass:[NSArray class]] ? static_cast<unsigned long>([(NSArray*)items count]) : 0UL;\n'
+        '  logf("PurchaseImportTask main items=%lu", cnt);\n'
+        '  if (orig_import_purchase_main) orig_import_purchase_main(self, _cmd);\n'
+        '  g_appstored_stage.store("import_purchase_end", std::memory_order_release);\n'
+        '  logf("PurchaseImportTask main END");\n'
+        '}\n',
+        "auth_compat PurchaseImportTask breadcrumbs",
+    )
+    ct = rep1(
+        ct,
+        'static void hook_asd_set_install_units(id self, SEL _cmd, long long units) {\n',
+        'static void hook_asd_set_install_units(id self, SEL _cmd, long long units) {\n'
+        '  g_appstored_stage.store("asd_set_install_units", std::memory_order_release);\n',
+        "auth_compat asd_set_install_units stage",
+    )
+    ct = rep1(
+        ct,
+        'static void hook_asd_set_phase(id self, SEL _cmd, long long phase) {\n',
+        'static void hook_asd_set_phase(id self, SEL _cmd, long long phase) {\n'
+        '  g_appstored_stage.store("asd_set_phase", std::memory_order_release);\n',
+        "auth_compat asd_set_phase stage",
+    )
+    ct = rep1(
+        ct,
+        'static void hook_asset_set_progress(id self, SEL _cmd, id block) {\n',
+        'static void hook_asset_set_progress(id self, SEL _cmd, id block) {\n'
+        '  g_appstored_stage.store("asset_set_progress", std::memory_order_release);\n',
+        "auth_compat asset_set_progress stage",
+    )
+    ct = rep1(
+        ct,
+        'static void hook_app_dl_main(id self, SEL _cmd, id handler) {\n'
+        '  if (!orig_app_dl_main) return;\n'
+        '  NSOperationQueue* queue = NSOperationQueue.currentQueue;\n',
+        'static void hook_app_dl_main(id self, SEL _cmd, id handler) {\n'
+        '  g_appstored_stage.store("app_dl_main_enter", std::memory_order_release);\n'
+        '  if (!orig_app_dl_main) return;\n'
+        '  NSOperationQueue* queue = NSOperationQueue.currentQueue;\n'
+        '  logf("AppInstallDownloadTask ENTER hasHandler=%d hasQueue=%d maxConc=%ld",\n'
+        '       handler != nil ? 1 : 0, queue != nil ? 1 : 0,\n'
+        '       queue ? static_cast<long>(queue.maxConcurrentOperationCount) : -999L);\n',
+        "auth_compat hook_app_dl_main enter log",
+    )
+    ct = rep1(
+        ct,
+        'static void hook_app_inst_main(id self, SEL _cmd) {\n',
+        'static void hook_app_inst_main(id self, SEL _cmd) {\n'
+        '  g_appstored_stage.store("app_inst_main_enter", std::memory_order_release);\n',
+        "auth_compat hook_app_inst_main stage",
+    )
+    ct = rep1(
+        ct,
+        '        added += hook_method("PurchaseImportTask", "main", false, (IMP)hook_import_purchase_main, (IMP*)&orig_import_purchase_main);\n'
+        '        added += hook_method("AppInstallDownloadTask", "mainWithCompletionHandler:", false, (IMP)hook_app_dl_main, (IMP*)&orig_app_dl_main);\n'
+        '        added += hook_method("ASDProgress", "setInstallCompletedUnitCount:", false, (IMP)hook_asd_set_install_units, (IMP*)&orig_asd_set_install_units);\n'
+        '        added += hook_method("ASDProgress", "setPhase:", false, (IMP)hook_asd_set_phase, (IMP*)&orig_asd_set_phase);\n'
+        '        added += hook_method("_TtC9appstored12AssetPromise", "setProgress:", false, (IMP)hook_asset_set_progress, (IMP*)&orig_asset_set_progress);\n'
+        '        added += hook_method("AppInstallInstallTask", "main", false, (IMP)hook_app_inst_main, (IMP*)&orig_app_inst_main);\n',
+        '        added += hook_method_checked("PurchaseImportTask", "main", false, (IMP)hook_import_purchase_main, (IMP*)&orig_import_purchase_main, "v16@0:8");\n'
+        '        added += hook_method_checked("AppInstallDownloadTask", "mainWithCompletionHandler:", false, (IMP)hook_app_dl_main, (IMP*)&orig_app_dl_main, "v24@0:8@?16");\n'
+        '        if (access(idroid_jbpath("/var/db/idroid-auth/disable_progress_hooks"), F_OK) != 0) {\n'
+        '          added += hook_method_checked("ASDProgress", "setInstallCompletedUnitCount:", false, (IMP)hook_asd_set_install_units, (IMP*)&orig_asd_set_install_units, "v24@0:8q16");\n'
+        '          added += hook_method_checked("ASDProgress", "setPhase:", false, (IMP)hook_asd_set_phase, (IMP*)&orig_asd_set_phase, "v24@0:8q16");\n'
+        '          added += hook_method_checked("_TtC9appstored12AssetPromise", "setProgress:", false, (IMP)hook_asset_set_progress, (IMP*)&orig_asset_set_progress, "v24@0:8@?16");\n'
+        '        }\n'
+        '        added += hook_method_checked("AppInstallInstallTask", "main", false, (IMP)hook_app_inst_main, (IMP*)&orig_app_inst_main, "v16@0:8");\n',
+        "auth_compat ABI-checked appstored hooks",
+    )
+    ct = rep1(
+        ct,
+        '  if (g_is_store_proc) load_storefront();\n',
+        '  if (g_is_store_proc) load_storefront();\n'
+        '  if (g_is_appstored) install_appstored_crash_logger();\n',
+        "auth_compat init appstored crash logger",
+    )
+
     cp.write_text(ct, encoding="utf-8")
     print("Patched src/auth_compat.mm")
+
+    # ---- 5. src/idroid_fairplayd.mm (r66 download start/progress observability) ----
+    fp_path = root / "src/idroid_fairplayd.mm"
+    if fp_path.exists():
+        ft = fp_path.read_text(encoding="utf-8")
+        old_dl_prog = (
+            '    auto on_progress = [&](uint64_t received, uint64_t total) {\n'
+            '      job.source_received = received;\n'
+            '      job.source_total = total;\n'
+            '      update_job_if_active(id, job);\n'
+            '    };\n'
+            '    auto is_cancelled = [&]() { return !job_is_active(id); };\n'
+            '    bool downloaded = download_to_file(url_text, headers, source, on_progress, is_cancelled, &err);\n'
+        )
+        new_dl_prog = (
+            '    int last_pct_bucket = -1;\n'
+            '    auto on_progress = [&](uint64_t received, uint64_t total) {\n'
+            '      job.source_received = received;\n'
+            '      job.source_total = total;\n'
+            '      update_job_if_active(id, job);\n'
+            '      if (total > 0) {\n'
+            '        int pct = static_cast<int>((received * 100ULL) / total);\n'
+            '        int bucket = pct / 25;\n'
+            '        if (bucket > last_pct_bucket && bucket >= 1 && bucket <= 3) {\n'
+            '          last_pct_bucket = bucket;\n'
+            '          logf("DLPROG id=%s item=%llu pct=%d recv=%llu total=%llu", id.c_str(),\n'
+            '               static_cast<unsigned long long>(item_id), pct,\n'
+            '               static_cast<unsigned long long>(received),\n'
+            '               static_cast<unsigned long long>(total));\n'
+            '        }\n'
+            '      }\n'
+            '    };\n'
+            '    auto is_cancelled = [&]() { return !job_is_active(id); };\n'
+            '    NSString* dlHost = [NSURL URLWithString:[NSString stringWithUTF8String:url_text.c_str()]].host;\n'
+            '    logf("DLSTRT id=%s item=%llu bundle=%s host=%s", id.c_str(),\n'
+            '         static_cast<unsigned long long>(item_id), bundle_id.c_str(),\n'
+            '         dlHost.UTF8String ?: "?");\n'
+            '    bool downloaded = download_to_file(url_text, headers, source, on_progress, is_cancelled, &err);\n'
+        )
+        ft = rep1(ft, old_dl_prog, new_dl_prog, "fairplayd DLSTRT/DLPROG")
+        fp_path.write_text(ft, encoding="utf-8")
+        print("Patched src/idroid_fairplayd.mm")
 
 if __name__ == "__main__":
     main()
