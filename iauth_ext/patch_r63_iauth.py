@@ -40,6 +40,12 @@ def main():
         if fn == "build.sh":
             t = rep1(
                 t,
+                '  -I"$DIR/deps/apple-auth/include" \\\n',
+                '  -I"$DIR/deps/apple-auth/include" \\\n  -I"$DIR/deps/mbedtls-3.6.2/include" \\\n',
+                "build.sh anisetted mbedtls include",
+            )
+            t = rep1(
+                t,
                 '  "$DIR/src/idroid_anisetted.mm" \\\n',
                 '  "$DIR/src/idroid_anisetted.mm" \\\n  "$DIR/src/redwood_fp_enroll.cpp" \\\n',
                 "build.sh anisetted fp_enroll",
