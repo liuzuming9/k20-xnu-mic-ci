@@ -264,8 +264,51 @@ jobs:
               '\t\taccelerator->registerService();'
           )
           assert old_acc in fbt, f'Expected publishAccelerator block not found in {fb_cpp}'
-          open(fb_cpp, 'w').write(fbt.replace(old_acc, new_acc, 1))
-          print(f'PATCHED {fb_cpp}: added metal!=0 ArcturusEngine/ArcturusDevice binding')
+          fbt = fbt.replace(old_acc, new_acc, 1)
+          # Restore f128f1d8 framebuffer defaults (bilinear gFilter=1, normal thread priority=0)
+          old_flt = 'static TUNABLE(uint32_t, gFilter, "fb_filter", 2);'
+          old_pri = 'static TUNABLE(uint32_t, gThreadPriority, "fb_pri", 92);'
+          assert old_flt in fbt and old_pri in fbt, f'Expected fb_filter/fb_pri defaults not found in {fb_cpp}'
+          fbt = fbt.replace(old_flt, 'static TUNABLE(uint32_t, gFilter, "fb_filter", 1);', 1)
+          fbt = fbt.replace(old_pri, 'static TUNABLE(uint32_t, gThreadPriority, "fb_pri", 0);', 1)
+          open(fb_cpp, 'w').write(fbt)
+          print(f'PATCHED {fb_cpp}: ArcturusEngine binding + f128f1d8 gFilter=1/gThreadPriority=0 defaults')
+
+          # Restore f128f1d8 MiniIOSurface default (surf_wrap=0 -> kIOReturnUnsupported; boot-arg surf_wrap=1 still available)
+          ms_cpp = 'raphael/kernel/iokit/Kernel/MiniIOSurface.cpp'
+          mst = open(ms_cpp).read()
+          old_sw = 'static TUNABLE(uint32_t, gSurfaceWrap, "surf_wrap", 1);'
+          assert old_sw in mst, f'Expected gSurfaceWrap default not found in {ms_cpp}'
+          open(ms_cpp, 'w').write(mst.replace(old_sw, 'static TUNABLE(uint32_t, gSurfaceWrap, "surf_wrap", 0);', 1))
+          print(f'PATCHED {ms_cpp}: restored f128f1d8 gSurfaceWrap=0 default')
+
+          # Restore f128f1d8 CS_OPS_ENTITLEMENTS_BLOB behavior (no raw embedded XML return when miniamfi has no OSEntitlements serializer).
+          # Returning raw XML in 56b4ec43 correlated with broken Wi-Fi auto-join, Bilibili black player, searchd/poster/MediaRemoteUI crashes.
+          kp_c = 'raphael/kernel/bsd/kern/kern_proc.c'
+          kpt = open(kp_c).read()
+          old_kp = (
+              '\t\terror = csblob_get_entitlements(blob, &start, &length);\n'
+              '\t\tif (error != 0) {\n'
+              '\t\t\tgoto out;\n'
+              '\t\t}\n'
+              '\t\terror = csops_copy_token(start, length, usize, uaddr);\n'
+              '\t\tgoto out;'
+          )
+          new_kp = (
+              '\t\t(void)start; (void)length;\n'
+              '\t\t/* Match f128f1d8: return 0 without copying raw embedded XML. */\n'
+              '\t\tgoto out;'
+          )
+          assert old_kp in kpt, f'Expected CS_OPS_ENTITLEMENTS_BLOB block not found in {kp_c}'
+          open(kp_c, 'w').write(kpt.replace(old_kp, new_kp, 1))
+          print(f'PATCHED {kp_c}: restored f128f1d8 CS_OPS_ENTITLEMENTS_BLOB behavior')
+
+          # Keep wifi startup logs visible in boot.log (restore quiet = false from f128f1d8)
+          wf_c = 'raphael/kernel/bsd/dev/hakios.wifi.c'
+          wft = open(wf_c).read()
+          assert wft.count('\tquiet = true;\n') == 1, 'Expected single quiet = true in hakios.wifi.c'
+          open(wf_c, 'w').write(wft.replace('\tquiet = true;\n', '\tquiet = false;\n', 1))
+          print(f'PATCHED {wf_c}: restored quiet = false')
           PY
 
       - name: Check patch logs & build XNU kernel
