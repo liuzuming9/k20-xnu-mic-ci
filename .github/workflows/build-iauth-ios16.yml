@@ -1,0 +1,94 @@
+name: iAuth iOS 16.5 arm64 Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-iauth:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Select Xcode & install cmake/ninja
+        run: |
+          set -euo pipefail
+          LATEST_XCODE="$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n1 || true)"
+          if [ -n "$LATEST_XCODE" ]; then
+            echo "Selecting $LATEST_XCODE"
+            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          command -v cmake >/dev/null || brew install cmake
+          command -v ninja >/dev/null || brew install ninja
+
+      - name: Clone tiann/iauth
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/tiann/iauth.git iauth
+          echo "iauth HEAD: $(git -C iauth rev-parse HEAD)"
+
+      - name: Patch for pure arm64 (non-PAC) iOS 16.5
+        run: |
+          set -euo pipefail
+          cd iauth
+          python3 - <<'PY'
+          from pathlib import Path
+          for fn in ('build_deps.sh', 'build.sh'):
+              p = Path(fn)
+              t = p.read_text(encoding='utf-8')
+              t2 = t.replace('-arch arm64e', '-arch arm64')
+              # Also prevent macOS 26/27 SDK auto-min bumping above 16.5
+              assert t2 != t, f'Expected -arch arm64e in {fn}'
+              p.write_text(t2, encoding='utf-8')
+              print(f'Patched {fn}: -arch arm64e -> -arch arm64 ({t.count("-arch arm64e")} hits)')
+          PY
+          # Verify no stray arm64e flags in build scripts
+          ! grep -n -- '-arch arm64e' build_deps.sh build.sh
+
+      - name: Cache third-party deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            iauth/deps
+            iauth/build/deps
+          key: iauth-deps-arm64-ios165-${{ hashFiles('iauth/fetch_deps.sh', 'iauth/build_deps.sh', 'iauth/patches/**') }}
+
+      - name: Build arm64 iOS 16.5 binaries & payload
+        env:
+          IOS_MIN_VER: '16.5'
+        run: |
+          set -euo pipefail
+          cd iauth
+          ./build.sh
+
+      - name: Verify pure arm64 Mach-O & stage tarball
+        run: |
+          set -euo pipefail
+          PAYLOAD="iauth/out/payload"
+          for bin in \
+            "$PAYLOAD/usr/libexec/idroid-anisetted" \
+            "$PAYLOAD/usr/libexec/idroid-nacd" \
+            "$PAYLOAD/usr/libexec/idroid-fairplayd" \
+            "$PAYLOAD/usr/lib/TweakInject/AuthCompat.dylib" \
+            "$PAYLOAD/usr/libexec/idroid-auth-selftest" \
+            "$PAYLOAD/Applications/AppleAuthImporter.app/AppleAuthImporter"; do
+            arch="$(lipo -archs "$bin")"
+            echo "$bin -> $arch"
+            test "$arch" = "arm64"
+            otool -l "$bin" | grep -A3 LC_BUILD_VERSION | head -n4 || true
+          done
+          mkdir -p out_art
+          tar -C "$PAYLOAD" -czf out_art/iauth-ios16-arm64-payload.tar.gz .
+          cp iauth/out/*_iphoneos-arm64.deb out_art/
+          cd out_art && sha256sum * > SHA256SUMS
+          ls -lh
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iauth-ios16-arm64
+          path: out_art/
+          retention-days: 14
