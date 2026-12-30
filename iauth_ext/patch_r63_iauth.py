@@ -1462,6 +1462,16 @@ static bool ani_contains_ci(const std::string& hay, const char* needle) {
     # so rewrite_store_request(), StoreReq/StoreResp, rewrite_buy_as_redownload(), and schedule_configurator_bootstrap()
     # never fired on iOS 16.5!). Use ABI-exact _prepareRequest:properties:error: + _completeTask:decodedObject:error:
     # + dataTaskWithRequest:[signpostID:]completionHandler: (zero block-arg-count guesswork!).
+    # r65: CRITICAL FIX — auth.itunes.apple.com/auth/v1/native/fast/ (with trailing slash) returns
+    # HTTP 204 / 301 / 404 HTML, whereas /auth/v1/native/fast (NO trailing slash, matching nx789j)
+    # returns HTTP 200 text/xml from MZAuth!
+    ct = rep1(
+        ct,
+        '    comps.path = @"/auth/v1/native/fast/";\n',
+        '    comps.path = @"/auth/v1/native/fast";\n',
+        "auth_compat strip trailing slash on /auth/v1/native/fast",
+    )
+
     # Also gate dt:1 helpers on read_auth_native_mode() == kMacFast so live A/B switching via auth_native_mode.txt works.
     ct = rep1(
         ct,
@@ -1608,6 +1618,7 @@ static void hook_ams16_complete(id self, SEL _cmd, id task, id decodedObj, id er
     long httpSt = 0;
     NSString* actHdr = nil;
     NSString* retryAfter = nil;
+    NSString* locHdr = nil;
     NSString* rct = nil;
     NSString* setCk = @"none";
     id resp = (task && [task respondsToSelector:sel_registerName("response")])
@@ -1617,6 +1628,7 @@ static void hook_ams16_complete(id self, SEL _cmd, id task, id decodedObj, id er
       httpSt = static_cast<long>(hr.statusCode);
       actHdr = [hr valueForHTTPHeaderField:@"X-Apple-Action"];
       retryAfter = [hr valueForHTTPHeaderField:@"Retry-After"];
+      locHdr = [hr valueForHTTPHeaderField:@"Location"];
       rct = [hr valueForHTTPHeaderField:@"Content-Type"];
       setCk = set_cookie_names_only(hr);
     }
@@ -1657,8 +1669,9 @@ static void hook_ams16_complete(id self, SEL _cmd, id task, id decodedObj, id er
       schedule_configurator_bootstrap(cfgAuth, nil);
     }
     NSString* errBrief = [error isKindOfClass:[NSError class]] ? describe_error_brief(error) : @"nil:0";
-    logf("StoreResp16 host=%s path=%s http=%ld ct=%s setck=[%s] keys=[%s] fail=%ld st=%ld errNo=%ld errKey=%s acct=%d tok=%d clr=%d items=%d dlg=%d act=%s ra=%s msg=%s err=%s",
+    logf("StoreResp16 host=%s path=%s http=%ld loc=%s ct=%s setck=[%s] keys=[%s] fail=%ld st=%ld errNo=%ld errKey=%s acct=%d tok=%d clr=%d items=%d dlg=%d act=%s ra=%s msg=%s err=%s",
          host.UTF8String ?: "?", path.UTF8String ?: "/", httpSt,
+         locHdr ? locHdr.UTF8String : "none",
          rct ? rct.UTF8String : "none", setCk.UTF8String ?: "none", pkeys.UTF8String ?: "none",
          failType, statusNum, errNum, errKey ? errKey.UTF8String : "none",
          hasAcct, hasTok, clrTok, items, hasDlg,
