@@ -250,7 +250,8 @@ jobs:
             export WIFI_OBJECT="$PWD/xnu-deps/build/ath10k/out/ath10k.o"
           fi
           ./xnu-build.sh -j4 -k BUILD_DSYM=0
-          K=$(find kernel xnu-src -name 'mach.development.bcm2837' 2>/dev/null | head -n 1)
+          K=$(find kernel -name 'mach.development.bcm2837' 2>/dev/null | head -n 1)
+          test -s "$K"
           cp "$K" "$GITHUB_WORKSPACE/output/k20-${{ matrix.mode }}-kernel.bin"
           cd "$GITHUB_WORKSPACE/output"
           sha256sum "k20-${{ matrix.mode }}-kernel.bin" > SHA256SUMS
