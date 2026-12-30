@@ -1,0 +1,227 @@
+name: K20 Pro XNU 16.5 LLVM-18 Mic+Metal Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-llvm18:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      THEOS: /home/runner/theos
+      RAPHAEL_BASE_SHA: 56b4ec4368e3cdfc2131592796d379806f52b82d
+      JOBS: '4'
+    steps:
+      - name: Install Ubuntu 24.04 clang-18 and build deps
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential clang-18 lld-18 llvm-18 flex bison m4 perl python3 python3-dev autoconf automake libtool libtinfo6 xz-utils uuid-dev 7zip ripgrep git curl libclang-rt-18-dev gawk file patch rsync
+          mkdir -p /tmp/bin18
+          ln -sf /usr/bin/clang-18 /tmp/bin18/clang
+          ln -sf /usr/bin/clang++-18 /tmp/bin18/clang++
+          ln -sf /usr/bin/llvm-ar-18 /tmp/bin18/llvm-ar
+          ln -sf /usr/bin/llvm-nm-18 /tmp/bin18/llvm-nm
+          echo "/tmp/bin18" >> "$GITHUB_PATH"
+          /tmp/bin18/clang --version | tee /tmp/clang-version.txt
+
+      - name: Prepare pinned test-210562a Theos toolchain and iPhoneOS16.5.sdk
+        run: |
+          set -euo pipefail
+          mkdir -p "$THEOS/toolchain" "$THEOS/sdks"
+          curl -fsSL --retry 3 -o /tmp/iOSToolchain.tar.xz \
+            https://github.com/L1ghtmann/llvm-project/releases/download/test-210562a/iOSToolchain-x86_64.tar.xz
+          echo "a72a7a577e2fbe2838b6b5e9c72034fa7d114af96f0e1d4b016f18730ce4056e  /tmp/iOSToolchain.tar.xz" | sha256sum -c -
+          tar -xJ -C "$THEOS/toolchain/" -f /tmp/iOSToolchain.tar.xz
+          rm -f /tmp/iOSToolchain.tar.xz
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git /tmp/theos-sdks
+          git -C /tmp/theos-sdks fetch --depth 1 origin 0222fd5413cf4b9af096f37b4621afa2688572f7
+          git -C /tmp/theos-sdks checkout 0222fd5413cf4b9af096f37b4621afa2688572f7
+          git -C /tmp/theos-sdks sparse-checkout set iPhoneOS16.5.sdk
+          cp -a /tmp/theos-sdks/iPhoneOS16.5.sdk "$THEOS/sdks/"
+          ls -la "$THEOS/toolchain/linux/iphone/bin/ld" "$THEOS/sdks/iPhoneOS16.5.sdk/SDKSettings.plist"
+
+      - name: Fetch yfl520/hackios-raphael and luolisen/k20-xnu
+        run: |
+          set -euo pipefail
+          git clone https://github.com/yfl520/hackios-raphael.git raphael
+          git -C raphael checkout "$RAPHAEL_BASE_SHA"
+          git clone --depth 1 https://github.com/luolisen/k20-xnu.git k20-xnu
+
+      - name: Apply k20-xnu mic patches + Run 10 reverts + exec_inject_conf[2048]
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          cp /tmp/clang-version.txt "$GITHUB_WORKSPACE/output/clang-version.txt"
+          python3 - <<'PY'
+          import os, re, shutil, subprocess, glob
+          base = 'raphael'
+          k20 = 'k20-xnu'
+          report = []
+
+          src_dir = os.path.join(k20, 'p1', 'src')
+          dst_bsd = os.path.join(base, 'kernel', 'bsd', 'dev')
+          for fn in sorted(os.listdir(src_dir)):
+              if fn.endswith(('.inc', '.h')):
+                  shutil.copy2(os.path.join(src_dir, fn), os.path.join(dst_bsd, fn))
+
+          ALLOW = {1, 42, 97, 101, 102, 109, 110, 112, 113, 115, 138, 139, 140, 141, 142, 143}
+          for p in sorted(glob.glob(os.path.join(k20, 'p1', 'patches', '*.patch'))):
+              bn = os.path.basename(p)
+              m = re.match(r'^(\d+)-', bn)
+              if not m or int(m.group(1)) not in ALLOW:
+                  continue
+              r = subprocess.run(['git', '-C', base, 'apply', '--check', os.path.abspath(p)], capture_output=True, text=True)
+              if r.returncode == 0:
+                  subprocess.check_call(['git', '-C', base, 'apply', os.path.abspath(p)])
+                  report.append(f'APPLIED {bn}')
+              else:
+                  subprocess.check_call(['patch', '-d', base, '-p1', '--forward', '--fuzz=3', '-i', os.path.abspath(p)])
+                  report.append(f'APPLIED-FUZZ {bn}')
+
+          for cfg in [
+              os.path.join(base, 'kernel', 'bsd', 'dev', 'raphael-data-config.h'),
+              os.path.join(base, 'xnuloader', 'raphael-data-config.h'),
+          ]:
+              if os.path.isfile(cfg):
+                  ct = open(cfg).read().replace('#define RAPHAEL_DATA_ARMED 0', '#define RAPHAEL_DATA_ARMED 1')
+                  open(cfg, 'w').write(ct)
+                  assert '#define RAPHAEL_DATA_ARMED 1' in ct
+
+          # Copy p1 .inc/.h wherever included
+          p1_files = [fn for fn in sorted(os.listdir(src_dir)) if fn.endswith(('.inc', '.h'))]
+          inc_dirs = {
+              os.path.join(base, 'kernel', 'bsd', 'dev'),
+              os.path.join(base, 'kernel', 'osfmk', 'arm64'),
+              os.path.join(base, 'kernel', 'iokit', 'Kernel'),
+          }
+          p1_pat = re.compile(r'#include\s+["<](p1-[^">]+\.(?:h|inc))[">]')
+          for root, _dirs, fnames in os.walk(os.path.join(base, 'kernel')):
+              if os.sep + 'BUILD' + os.sep in root: continue
+              for fn in fnames:
+                  if fn.endswith(('.c', '.cpp', '.h', '.inc', '.s', '.S')):
+                      try: ftxt = open(os.path.join(root, fn), 'r', errors='ignore').read()
+                      except OSError: continue
+                      if p1_pat.search(ftxt): inc_dirs.add(root)
+          for dst in sorted(inc_dirs):
+              if os.path.isdir(dst):
+                  for fn in p1_files:
+                      shutil.copy2(os.path.join(src_dir, fn), os.path.join(dst, fn))
+
+          # Sound & live RW mic relaxations
+          p = 'raphael/kernel/bsd/dev/hakios.sound.c'
+          txt = open(p).read()
+          for old, new in [
+              ('if (out > 4096) out = 4096;', 'if (out > 28672) out = 28672;'),
+              ('if (out < -4096) out = -4096;', 'if (out < -28672) out = -28672;'),
+              ('if (output > 4096) output = 4096;', 'if (output > 28672) output = 28672;'),
+              ('if (output < -4096) output = -4096;', 'if (output < -28672) output = -28672;'),
+              ('\t\tbelow = 144;', '\t\tbelow = 24;'),
+              ('if (below < 144) below = 144;', 'if (below < 16) below = 16;'),
+              ('raphael_pcm_gain = 0; on = guard_on = false; given_up = true;', 'on = guard_on = false; given_up = false;'),
+          ]:
+              txt = txt.replace(old, new)
+          open(p, 'w').write(txt)
+          for mp in ['raphael/kernel/bsd/dev/p1-mic-device.inc', 'raphael/kernel/osfmk/arm64/p1-mic-device.inc', 'raphael/kernel/iokit/Kernel/p1-mic-device.inc']:
+              if os.path.isfile(mp):
+                  mt = open(mp).read()
+                  old_m = 'if (strcmp(name,"mediaserverd") || !(flags&FREAD) || (flags&FWRITE)) return EACCES;'
+                  new_m = 'if ((strcmp(name,"mediaserverd") && strcmp(name,"volte_rx")) || !(flags&FREAD) || (flags&FWRITE)) return EACCES;'
+                  assert old_m in mt
+                  open(mp, 'w').write(mt.replace(old_m, new_m, 1))
+          mic_c = 'raphael/kernel/bsd/dev/hakios.mic.c'
+          mct = open(mic_c).read()
+          old_u = 'PE_parse_boot_argn("ufs_write",&write,sizeof(write)) && !write &&'
+          assert old_u in mct
+          open(mic_c, 'w').write(mct.replace(old_u, '(write || !write) &&', 1))
+          for vp in ['raphael/kernel/bsd/dev/p1-codec-vote.inc', 'raphael/kernel/osfmk/arm64/p1-codec-vote.inc', 'raphael/kernel/iokit/Kernel/p1-codec-vote.inc']:
+              if os.path.isfile(vp):
+                  vt = open(vp).read()
+                  old_iso = '    if (!hakios_is_raphael() || !PE_parse_boot_argn("p1_slim",&mode,sizeof(mode)) || (mode!=8 && mode!=9 && mode!=10) ||\n        !PE_parse_boot_argn("ufs_write",&v,sizeof(v)) || v ||'
+                  assert old_iso in vt
+                  vt = vt.replace(old_iso, '    (void)v; (void)exclude;\n    if (hakios_is_raphael() && PE_parse_boot_argn("p1_slim",&mode,sizeof(mode)) && (mode==8 || mode==9 || mode==10)) return true;\n    if (!hakios_is_raphael() || !PE_parse_boot_argn("p1_slim",&mode,sizeof(mode)) || (mode!=8 && mode!=9 && mode!=10) ||\n        !PE_parse_boot_argn("ufs_write",&v,sizeof(v)) || v ||', 1)
+                  old_tv = '        !PE_parse_boot_argn("ufs_write",&value,sizeof(value)) || value ||\n        (PE_parse_boot_argn("cam",&cam,sizeof(cam)) &&\n            (cam!=5 || !PE_parse_boot_argn("cam_session",&session,sizeof(session)) || session!=1)) ||'
+                  assert old_tv in vt
+                  vt = vt.replace(old_tv, '        ((void)value, (void)cam, (void)session, 0) ||', 1)
+                  open(vp, 'w').write(vt)
+
+          # ArcturusEngine Metal binding + Run 10 reverts
+          fb_cpp = 'raphael/kernel/iokit/Kernel/MiniIOMobileFramebuffer.cpp'
+          fbt = open(fb_cpp).read()
+          old_acc = '\t\taccelerator->setName("sgx");\n\t\taccelerator->registerService();'
+          new_acc = (
+              '\t\taccelerator->setName("sgx");\n'
+              '\t\tuint32_t metal_on = 0;\n'
+              '\t\tif (PE_parse_boot_argn("metal", &metal_on, sizeof(metal_on)) && metal_on != 0) {\n'
+              '\t\t\taccelerator->setProperty("MetalPluginName", "ArcturusEngine");\n'
+              '\t\t\taccelerator->setProperty("MetalPluginClassName", "ArcturusDevice");\n'
+              '\t\t}\n'
+              '\t\taccelerator->registerService();'
+          )
+          assert old_acc in fbt
+          fbt = fbt.replace(old_acc, new_acc, 1)
+          fbt = fbt.replace('static TUNABLE(uint32_t, gFilter, "fb_filter", 2);', 'static TUNABLE(uint32_t, gFilter, "fb_filter", 1);', 1)
+          fbt = fbt.replace('static TUNABLE(uint32_t, gThreadPriority, "fb_pri", 92);', 'static TUNABLE(uint32_t, gThreadPriority, "fb_pri", 0);', 1)
+          open(fb_cpp, 'w').write(fbt)
+
+          ms_cpp = 'raphael/kernel/iokit/Kernel/MiniIOSurface.cpp'
+          mst = open(ms_cpp).read()
+          assert 'static TUNABLE(uint32_t, gSurfaceWrap, "surf_wrap", 1);' in mst
+          open(ms_cpp, 'w').write(mst.replace('static TUNABLE(uint32_t, gSurfaceWrap, "surf_wrap", 1);', 'static TUNABLE(uint32_t, gSurfaceWrap, "surf_wrap", 0);', 1))
+
+          kp_c = 'raphael/kernel/bsd/kern/kern_proc.c'
+          kpt = open(kp_c).read()
+          old_kp = '\t\terror = csblob_get_entitlements(blob, &start, &length);\n\t\tif (error != 0) {\n\t\t\tgoto out;\n\t\t}\n\t\terror = csops_copy_token(start, length, usize, uaddr);\n\t\tgoto out;'
+          assert old_kp in kpt
+          open(kp_c, 'w').write(kpt.replace(old_kp, '\t\t(void)start; (void)length;\n\t\tgoto out;', 1))
+
+          wf_c = 'raphael/kernel/bsd/dev/hakios.wifi.c'
+          wft = open(wf_c).read()
+          assert wft.count('\tquiet = true;\n') == 1
+          open(wf_c, 'w').write(wft.replace('\tquiet = true;\n', '\tquiet = false;\n', 1))
+
+          # Expand kern.exec_inject buffer 512 -> 2048 so AuthCompat.dylib lists exact processes cleanly
+          ke_c = 'raphael/kernel/bsd/kern/kern_exec.c'
+          ket = open(ke_c).read()
+          assert 'static char exec_inject_conf[512];' in ket
+          open(ke_c, 'w').write(ket.replace('static char exec_inject_conf[512];', 'static char exec_inject_conf[2048];', 1))
+          report.append('PATCHED kern_exec.c: exec_inject_conf[2048]')
+
+          open(os.path.join(os.environ['GITHUB_WORKSPACE'], 'output', 'patch-report.txt'), 'w').write('\n'.join(report) + '\n')
+          print('\n'.join(report))
+          PY
+
+      - name: Build deps, ath10k, and XNU kernel with STOCK Ubuntu clang-18
+        run: |
+          set -euo pipefail
+          cd raphael
+          which clang && clang --version
+          xnu-deps/setup.sh
+          python3 tools/mk-ath10k.py
+          export WIFI_OBJECT="$PWD/xnu-deps/build/ath10k/out/ath10k.o"
+          ./xnu-build.sh -j4 -k BUILD_DSYM=0
+          K=$(find kernel -name 'mach.development.bcm2837' 2>/dev/null | head -n 1)
+          test -s "$K"
+          python3 - "$K" <<'PY'
+          import hashlib, pathlib, struct, sys
+          data = pathlib.Path(sys.argv[1]).read_bytes()
+          assert struct.unpack_from('<II', data) == (0xfeedfacf, 0x100000c)
+          print('Size:', len(data), 'sha256:', hashlib.sha256(data).hexdigest())
+          print('OUTLINED_FUNCTION:', data.count(b'_OUTLINED_FUNCTION_'))
+          print('.cold.1:', data.count(b'.cold.1'))
+          print('P1input:', data.count(b'P1input:'))
+          print('MetalPluginName:', data.count(b'MetalPluginName'))
+          PY
+          cp "$K" "$GITHUB_WORKSPACE/output/k20-llvm18-kernel.bin"
+          cd "$GITHUB_WORKSPACE/output"
+          sha256sum k20-llvm18-kernel.bin > SHA256SUMS
+
+      - name: Upload kernel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: k20-llvm18-kernel
+          path: output/
+          retention-days: 14
