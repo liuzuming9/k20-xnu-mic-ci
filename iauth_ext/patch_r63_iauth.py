@@ -646,7 +646,7 @@ bool sign_albert_digest_with_apsd(const Bytes& apsd_bytes,
     nt = rep1(
         nt,
         '  bool sign_locked(const uint8_t* data, size_t len, Bytes& sig_out, std::string* err_out) {\n',
-        apns_methods + '\n  bool sign_locked(const uint8_t* data, size_t len, Bytes& sig_out, std::string* err_out) {\n',
+        ' public:\n' + apns_methods + '\n private:\n  bool sign_locked(const uint8_t* data, size_t len, Bytes& sig_out, std::string* err_out) {\n',
         "nacd apns methods",
     )
     nt = rep1(
