@@ -1385,6 +1385,15 @@ static bool ani_contains_ci(const std::string& hay, const char* needle) {
               extra_helpers + 'static id (*orig_ams_auth_perform)(id, SEL) = nullptr;\n',
               "auth_compat extra_helpers")
 
+    # Forward-declare maybe_trigger_fp_auto_enroll before hook_purchase_proto_handle (~line 3408)
+    ct = rep1(
+        ct,
+        'static void dd_fairplay_prefetch(NSDictionary* buyReply);\n',
+        'static void dd_fairplay_prefetch(NSDictionary* buyReply);\n'
+        'static void maybe_trigger_fp_auto_enroll(uint64_t dsid, NSString* xtok, NSString* sf, NSString* host);\n',
+        "auth_compat fwd maybe_trigger_fp_auto_enroll",
+    )
+
     # Wire auto_enroll right inside hook_purchase_proto_handle when dd_is_buy_path fires
     ct = rep1(
         ct,
