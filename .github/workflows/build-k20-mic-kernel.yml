@@ -248,6 +248,24 @@ jobs:
                   )
                   open(vp, 'w').write(vt)
                   print(f'PATCHED {vp}: relaxed lab boot-arg guards for live iOS')
+
+          # Bind ArcturusEngine / ArcturusDevice on IOAcceleratorES when boot-arg metal != 0
+          fb_cpp = 'raphael/kernel/iokit/Kernel/MiniIOMobileFramebuffer.cpp'
+          fbt = open(fb_cpp).read()
+          old_acc = '\t\taccelerator->setName("sgx");\n\t\taccelerator->registerService();'
+          new_acc = (
+              '\t\taccelerator->setName("sgx");\n'
+              '\t\tuint32_t metal_on = 0;\n'
+              '\t\tif (PE_parse_boot_argn("metal", &metal_on, sizeof(metal_on)) && metal_on != 0) {\n'
+              '\t\t\taccelerator->setProperty("MetalPluginName", "ArcturusEngine");\n'
+              '\t\t\taccelerator->setProperty("MetalPluginClassName", "ArcturusDevice");\n'
+              '\t\t\tIOLog("ArcturusEngine: metal=1: bound ArcturusEngine / ArcturusDevice\\n");\n'
+              '\t\t}\n'
+              '\t\taccelerator->registerService();'
+          )
+          assert old_acc in fbt, f'Expected publishAccelerator block not found in {fb_cpp}'
+          open(fb_cpp, 'w').write(fbt.replace(old_acc, new_acc, 1))
+          print(f'PATCHED {fb_cpp}: added metal!=0 ArcturusEngine/ArcturusDevice binding')
           PY
 
       - name: Check patch logs & build XNU kernel
@@ -295,8 +313,9 @@ jobs:
           import hashlib, pathlib, struct, sys
           data = pathlib.Path(sys.argv[1]).read_bytes()
           assert struct.unpack_from('<II', data) == (0xfeedfacf, 0x100000c), 'not ARM64 Mach-O'
-          for marker in [b'hakios', b'hakios-mic', b'raphael-bt', b'tfa9874', b'raphael_baseband', b'charge-guard6']:
+          for marker in [b'hakios', b'hakios-mic', b'raphael-bt', b'tfa9874', b'raphael_baseband', b'charge-guard6', b'MetalPluginName', b'ArcturusEngine']:
               print(f'Marker {marker.decode()}: {marker in data.lower() or marker in data}')
+          assert b'MetalPluginName' in data and b'ArcturusEngine' in data, 'Missing MetalPluginName/ArcturusEngine!'
           print('Kernel bytes:', len(data), 'sha256:', hashlib.sha256(data).hexdigest())
           PY
           cp "$K" "$GITHUB_WORKSPACE/output/k20-mic-kernel.bin"
