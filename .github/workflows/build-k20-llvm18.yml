@@ -51,7 +51,7 @@ jobs:
           git -C raphael checkout "$RAPHAEL_BASE_SHA"
           git clone --depth 1 https://github.com/luolisen/k20-xnu.git k20-xnu
 
-      - name: Apply k20-xnu mic patches + Run 10 reverts + exec_inject_conf[2048]
+      - name: Apply k20-xnu mic patches + k34 parity C fixes + exec_inject_conf[2048]
         run: |
           set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/output"
@@ -111,7 +111,7 @@ jobs:
                   for fn in p1_files:
                       shutil.copy2(os.path.join(src_dir, fn), os.path.join(dst, fn))
 
-          # Sound & live RW mic relaxations
+          # Sound & live RW mic relaxations (+ watch_raphael guard attenuation fix)
           p = 'raphael/kernel/bsd/dev/hakios.sound.c'
           txt = open(p).read()
           for old, new in [
@@ -121,9 +121,13 @@ jobs:
               ('if (output < -4096) output = -4096;', 'if (output < -28672) output = -28672;'),
               ('\t\tbelow = 144;', '\t\tbelow = 24;'),
               ('if (below < 144) below = 144;', 'if (below < 16) below = 16;'),
+              ('hakios_guard_attenuation(0); /* conservative guard before actual attenuation */',
+               'hakios_guard_attenuation(below); /* match k34: avoid double limiting */'),
               ('raphael_pcm_gain = 0; on = guard_on = false; given_up = true;', 'on = guard_on = false; given_up = false;'),
           ]:
-              txt = txt.replace(old, new)
+              if old in txt:
+                  txt = txt.replace(old, new)
+          assert 'hakios_guard_attenuation(below);' in txt
           open(p, 'w').write(txt)
           for mp in ['raphael/kernel/bsd/dev/p1-mic-device.inc', 'raphael/kernel/osfmk/arm64/p1-mic-device.inc', 'raphael/kernel/iokit/Kernel/p1-mic-device.inc']:
               if os.path.isfile(mp):
@@ -190,6 +194,149 @@ jobs:
           open(ke_c, 'w').write(ket.replace('static char exec_inject_conf[512];', 'static char exec_inject_conf[2048];', 1))
           report.append('PATCHED kern_exec.c: exec_inject_conf[2048]')
 
+          # === K34 PARITY C SOURCE PATCHES (eliminating all legacy binary code caves) ===
+
+          # 1. hakios.apple80211.c: RSSI_BOUNDS (106) -> {1, -19, 65, -80} (Wi-Fi auto-join!)
+          a8_c = 'raphael/kernel/bsd/dev/hakios.apple80211.c'
+          a8t = open(a8_c).read()
+          old_a8 = '\tcase 21:                                /* how the last join went (0: not over yet) */'
+          new_a8 = (
+              '\tcase 106: {                             /* RSSI_BOUNDS: required by iOS 16.5 wifid for auto-join */\n'
+              '\t\tint32_t bounds[4] = { 1, -19, 65, -80 };\n'
+              '\t\treturn give(request, bounds, sizeof(bounds));\n'
+              '\t}\n'
+              '\tcase 21:                                /* how the last join went (0: not over yet) */'
+          )
+          assert old_a8 in a8t
+          open(a8_c, 'w').write(a8t.replace(old_a8, new_a8, 1))
+          report.append('PATCHED hakios.apple80211.c: case 106 RSSI_BOUNDS {1, -19, 65, -80}')
+
+          # 2. kern_minimac.c: SANDBOX_SYSCALL_CHECK (2) BlastDoor handler (Messages + photoanalysisd)
+          mm_c = 'raphael/kernel/bsd/kern/kern_minimac.c'
+          mmt = open(mm_c).read()
+          old_mm = (
+              'static int\n'
+              'minisandbox_policy_syscall(struct proc *p, int call, user_addr_t arg)\n'
+              '{\n'
+              '\tif (call >= 0 && call < 64 && (minisandbox_seen & (1ULL << call)) == 0) {\n'
+              '\t\tminisandbox_seen |= 1ULL << call;\n'
+              '\t\tprintf("minisandbox: request %d (first seen from %s[%d]): %s\\n", call, p->p_comm, proc_getpid(p),\n'
+              '\t\t    call == SANDBOX_SYSCALL_CONTAINER_PATH ? "answered" : "allowed");\n'
+              '\t}\n'
+              '\tif (call == SANDBOX_SYSCALL_CONTAINER_PATH) {\n'
+              '\t\treturn minisandbox_container_path(arg);\n'
+              '\t}\n'
+              '\treturn 0;\n'
+              '}'
+          )
+          new_mm = (
+              '#define SANDBOX_SYSCALL_CHECK           2\n'
+              'extern void proc_name(int pid, char *buf, int size);\n\n'
+              'static int\n'
+              'minisandbox_check_blastdoor(user_addr_t arg)\n'
+              '{\n'
+              '\tstruct {\n'
+              '\t\tuser_addr_t result;\n'
+              '\t\tint64_t     pid;\n'
+              '\t\tuint64_t    operation;\n'
+              '\t\tuint64_t    unused1;\n'
+              '\t\tuint64_t    unused2;\n'
+              '\t\tuint64_t    flags;\n'
+              '\t\tuint32_t    pidversion;\n'
+              '\t\tuint32_t    pad;\n'
+              '\t} args;\n'
+              '\tchar name[33] = { 0 };\n'
+              '\tproc_t p;\n'
+              '\tint error;\n\n'
+              '\t_Static_assert(sizeof(args) == 0x38, "sandbox check args size");\n'
+              '\terror = copyin(arg, &args, sizeof(args));\n'
+              '\tif (error != 0) {\n'
+              '\t\treturn error;\n'
+              '\t}\n'
+              '\tif (args.operation != 0 || args.result == USER_ADDR_NULL || args.pid <= 0 || (uint64_t)args.pid > 0x7fffffffULL) {\n'
+              '\t\treturn 0;\n'
+              '\t}\n'
+              '\tp = proc_find((int)args.pid);\n'
+              '\tif (p == PROC_NULL) {\n'
+              '\t\treturn ESRCH;\n'
+              '\t}\n'
+              '\tif ((args.flags & 0x40000000ULL) && (uint32_t)proc_pidversion(p) != args.pidversion) {\n'
+              '\t\tproc_rele(p);\n'
+              '\t\treturn ESRCH;\n'
+              '\t}\n'
+              '\tproc_name((int)args.pid, name, sizeof(name));\n'
+              '\tproc_rele(p);\n'
+              '\tif (strnstr(name, "BlastDoo", 32) != NULL) {\n'
+              '\t\tuint64_t one = 1;\n'
+              '\t\treturn copyout(&one, args.result, sizeof(one));\n'
+              '\t}\n'
+              '\treturn 0;\n'
+              '}\n\n'
+              'static int\n'
+              'minisandbox_policy_syscall(struct proc *p, int call, user_addr_t arg)\n'
+              '{\n'
+              '\tif (call >= 0 && call < 64 && (minisandbox_seen & (1ULL << call)) == 0) {\n'
+              '\t\tminisandbox_seen |= 1ULL << call;\n'
+              '\t\tprintf("minisandbox: request %d (first seen from %s[%d]): %s\\n", call, p->p_comm, proc_getpid(p),\n'
+              '\t\t    (call == SANDBOX_SYSCALL_CONTAINER_PATH || call == SANDBOX_SYSCALL_CHECK) ? "answered" : "allowed");\n'
+              '\t}\n'
+              '\tif (call == SANDBOX_SYSCALL_CONTAINER_PATH) {\n'
+              '\t\treturn minisandbox_container_path(arg);\n'
+              '\t}\n'
+              '\tif (call == SANDBOX_SYSCALL_CHECK) {\n'
+              '\t\treturn minisandbox_check_blastdoor(arg);\n'
+              '\t}\n'
+              '\treturn 0;\n'
+              '}'
+          )
+          assert old_mm in mmt
+          open(mm_c, 'w').write(mmt.replace(old_mm, new_mm, 1))
+          report.append('PATCHED kern_minimac.c: SANDBOX_SYSCALL_CHECK (2) BlastDoor')
+
+          # 3. coachz_bb_qmux.h: raise QMI_CTL_GET_VERSION_INFO cap 32 -> 64 and skip non-8-bit/CTL IDs
+          qm_h = 'raphael/kernel/iokit/Kernel/coachz_bb_qmux.h'
+          qmt = open(qm_h).read()
+          old_qm = (
+              '        uint8_t list[1 + 5 * 32];\n'
+              '        uint32_t count = 0;\n'
+              '        for (unsigned i = 0; i < CBQ_MAX_SERVERS && count < 32; i++) {\n'
+              '            const struct cbq_server *s2 = &b->server[i];\n'
+              '            if (!s2->present || cbq_server_find(b, s2->service) != s2) continue;'
+          )
+          new_qm = (
+              '        uint8_t list[1 + 5 * CBQ_MAX_SERVERS];\n'
+              '        uint32_t count = 0;\n'
+              '        for (unsigned i = 0; i < CBQ_MAX_SERVERS && count < CBQ_MAX_SERVERS; i++) {\n'
+              '            const struct cbq_server *s2 = &b->server[i];\n'
+              '            if (!s2->present || !s2->service || s2->service > 0xffu || cbq_server_find(b, s2->service) != s2) continue;'
+          )
+          assert old_qm in qmt
+          open(qm_h, 'w').write(qmt.replace(old_qm, new_qm, 1))
+          report.append('PATCHED coachz_bb_qmux.h: QMI_CTL_GET_VERSION_INFO cap 32->64 + 8-bit filter')
+
+          # 4. RaphaelBaseband.cpp: WDS 0x0028 dummy 3GPP2 profile_index=0xFF -> Result=0 OK
+          rb_cpp = 'raphael/kernel/iokit/Kernel/RaphaelBaseband.cpp'
+          rbt = open(rb_cpp).read()
+          old_rb = (
+              '  case CBQ_TO_MODEM:\n'
+              '    if (cbd_vendor_reporting(r.service,data+CBQ_HDR,r.len)) {'
+          )
+          new_rb = (
+              '  case CBQ_TO_MODEM:\n'
+              '    if (r.service == 1u && r.len >= 12u) {\n'
+              '      const uint8_t *sdu = data + CBQ_HDR;\n'
+              '      if (cbq_rd16(sdu + 3) == 0x0028u && sdu[7] == 0x01u && sdu[10] == 0x01u && sdu[11] == 0xffu) {\n'
+              '        const uint32_t n = cbq_private_answer(sdu, r.service, r.cid, 0, nullptr, 0, bb_out, sizeof bb_out);\n'
+              '        if (n) bb_push(channel, bb_out, n);\n'
+              '        break;\n'
+              '      }\n'
+              '    }\n'
+              '    if (cbd_vendor_reporting(r.service,data+CBQ_HDR,r.len)) {'
+          )
+          assert old_rb in rbt
+          open(rb_cpp, 'w').write(rbt.replace(old_rb, new_rb, 1))
+          report.append('PATCHED RaphaelBaseband.cpp: WDS 0x0028 dummy 3GPP2 profile_index=0xFF OK')
+
           open(os.path.join(os.environ['GITHUB_WORKSPACE'], 'output', 'patch-report.txt'), 'w').write('\n'.join(report) + '\n')
           print('\n'.join(report))
           PY
@@ -214,6 +361,7 @@ jobs:
           print('.cold.1:', data.count(b'.cold.1'))
           print('P1input:', data.count(b'P1input:'))
           print('MetalPluginName:', data.count(b'MetalPluginName'))
+          print('BlastDoo:', data.count(b'BlastDoo'))
           PY
           cp "$K" "$GITHUB_WORKSPACE/output/k20-llvm18-kernel.bin"
           cd "$GITHUB_WORKSPACE/output"
