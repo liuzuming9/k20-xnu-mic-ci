@@ -1457,6 +1457,237 @@ static bool ani_contains_ci(const std::string& hay, const char* needle) {
         '                      strcmp(g_proc, "AuthorizationPromptService") == 0 ||\n                      strcmp(g_proc, "StoreKitUIService") == 0;',
         "auth_compat StoreKitUIService baa",
     )
+
+    # r64: iOS 16.5 AMSURLSession hooks (tiann/iauth only hooked iOS 26/27 5-arg createDataTaskWithRequest:...,
+    # so rewrite_store_request(), StoreReq/StoreResp, rewrite_buy_as_redownload(), and schedule_configurator_bootstrap()
+    # never fired on iOS 16.5!). Use ABI-exact _prepareRequest:properties:error: + _completeTask:decodedObject:error:
+    # + dataTaskWithRequest:[signpostID:]completionHandler: (zero block-arg-count guesswork!).
+    # Also gate dt:1 helpers on read_auth_native_mode() == kMacFast so live A/B switching via auth_native_mode.txt works.
+    ct = rep1(
+        ct,
+        'static id hook_fp_devtype_dt1(id, SEL) { return @"dt:1"; }\n',
+        'static id (*orig_fp_devtype_dt1)(id, SEL) = nullptr;\n'
+        'static id hook_fp_devtype_dt1(id self, SEL _cmd) {\n'
+        '  if (read_auth_native_mode() == AuthNativeMode::kMacFast) return @"dt:1";\n'
+        '  return orig_fp_devtype_dt1 ? orig_fp_devtype_dt1(self, _cmd) : nil;\n'
+        '}\n',
+        "auth_compat dt1 mode gate AMSUserAgent",
+    )
+    ct = rep1(
+        ct,
+        'static id hook_ss_fp_devtype(id, SEL) { return @"dt:1"; }\n',
+        'static id (*orig_ss_fp_devtype)(id, SEL) = nullptr;\n'
+        'static id hook_ss_fp_devtype(id self, SEL _cmd) {\n'
+        '  if (read_auth_native_mode() == AuthNativeMode::kMacFast) return @"dt:1";\n'
+        '  return orig_ss_fp_devtype ? orig_ss_fp_devtype(self, _cmd) : nil;\n'
+        '}\n',
+        "auth_compat dt1 mode gate SSDevice",
+    )
+    ct = ct.replace(
+        'hook_method("AMSUserAgent", "_sharedComponentFairPlayDeviceType", false, (IMP)hook_fp_devtype_dt1, nullptr);',
+        'hook_method("AMSUserAgent", "_sharedComponentFairPlayDeviceType", false, (IMP)hook_fp_devtype_dt1, (IMP*)&orig_fp_devtype_dt1);',
+    )
+    ct = rep1(
+        ct,
+        'hook_method("SSDevice", "_fairPlayDeviceTypeString", false, (IMP)hook_ss_fp_devtype, nullptr);',
+        'hook_method("SSDevice", "_fairPlayDeviceTypeString", false, (IMP)hook_ss_fp_devtype, (IMP*)&orig_ss_fp_devtype);',
+        "auth_compat SSDevice orig",
+    )
+
+    ios16_ams_hooks = r'''
+static char kCfgAuthAssocKey = 0;
+static char kStoreTraceLoggedKey = 0;
+
+static id ams16_prepare_and_trace(id req, NSData* __autoreleasing* outCfgAuth) {
+  NSData* cfgAuthBody = extract_configurator_auth_payload(req);
+  if (outCfgAuth) *outCfgAuth = cfgAuthBody;
+  id effReq = rewrite_store_request(req);
+  if (g_is_appstored) dd_capture_request(effReq);
+  if ([effReq isKindOfClass:[NSURLRequest class]]) {
+    NSURLRequest* ur = (NSURLRequest*)effReq;
+    NSURL* u = ur.URL;
+    NSString* host = u.host.lowercaseString ?: @"";
+    NSString* path = u.path ?: @"/";
+    bool want_trace = host_wants_store_trace(host) &&
+                      ![host hasPrefix:@"bag."] &&
+                      ![host hasPrefix:@"init."] &&
+                      ![path containsString:@"/bag."];
+    if (want_trace && !objc_getAssociatedObject(effReq, &kStoreTraceLoggedKey)) {
+      NSString* ct = [ur valueForHTTPHeaderField:@"Content-Type"] ?: @"none";
+      NSString* ua = [ur valueForHTTPHeaderField:@"User-Agent"] ?: @"none";
+      NSString* sigHdr = [ur valueForHTTPHeaderField:@"X-Apple-ActionSignature"];
+      NSString* ckNames = cookie_names_only([ur valueForHTTPHeaderField:@"Cookie"]);
+      NSString* hkeys = join_key_names(ur.allHTTPHeaderFields);
+      NSString* bkeys = @"none";
+      NSString* bguid = @"none";
+      NSString* bpp = @"none";
+      const char* bkb = "none";
+      NSData* bd = ur.HTTPBody;
+      if (bd.length > 0 && bd.length < 262144) {
+        id parsed = [NSJSONSerialization JSONObjectWithData:bd options:0 error:nil];
+        if (![parsed isKindOfClass:[NSDictionary class]]) {
+          parsed = [NSPropertyListSerialization propertyListWithData:bd options:0 format:NULL error:nil];
+        }
+        if ([parsed isKindOfClass:[NSDictionary class]]) {
+          NSDictionary* pd = (NSDictionary*)parsed;
+          bkeys = join_key_names(pd);
+          if ([pd[@"guid"] isKindOfClass:[NSString class]]) bguid = pd[@"guid"];
+          if ([pd[@"pricingParameters"] isKindOfClass:[NSString class]]) bpp = pd[@"pricingParameters"];
+          if ([pd[@"kbsync"] isKindOfClass:[NSData class]]) bkb = "data";
+          else if ([pd[@"kbsync"] isKindOfClass:[NSString class]]) bkb = "str";
+        }
+      }
+      logf("StoreReq16 %s %s%s ct=%s sig=%lu guid=%s pp=%s kb=%s ck=[%s] ua=%.80s hkeys=[%s] body=%lu bkeys=[%s]",
+           ur.HTTPMethod.UTF8String ?: "?", host.UTF8String ?: "?", path.UTF8String ?: "/",
+           ct.UTF8String ?: "none", static_cast<unsigned long>(sigHdr.length),
+           bguid.UTF8String ?: "none", bpp.UTF8String ?: "none", bkb,
+           ckNames.UTF8String ?: "none",
+           ua.UTF8String ?: "none", hkeys.UTF8String ?: "none",
+           static_cast<unsigned long>(bd.length), bkeys.UTF8String ?: "none");
+      objc_setAssociatedObject(effReq, &kStoreTraceLoggedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+  }
+  return effReq;
+}
+
+static id (*orig_ams16_prep)(id, SEL, id, id, NSError**) = nullptr;
+static id hook_ams16_prep(id self, SEL _cmd, id req, id props, NSError** errOut) {
+  NSData* cfgAuth = nil;
+  id effReq = ams16_prepare_and_trace(req, &cfgAuth);
+  id out = orig_ams16_prep ? orig_ams16_prep(self, _cmd, effReq, props, errOut) : effReq;
+  if (out && [out isKindOfClass:[NSURLRequest class]]) {
+    id eff2 = ams16_prepare_and_trace(out, cfgAuth ? nullptr : &cfgAuth);
+    if (eff2) out = eff2;
+    if (cfgAuth.length > 0) {
+      objc_setAssociatedObject(out, &kCfgAuthAssocKey, cfgAuth, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    }
+  }
+  return out;
+}
+
+static id (*orig_ams16_dt_sig)(id, SEL, id, unsigned long long, id) = nullptr;
+static id hook_ams16_dt_sig(id self, SEL _cmd, id req, unsigned long long sp, id comp) {
+  NSData* cfgAuth = nil;
+  id effReq = ams16_prepare_and_trace(req, &cfgAuth);
+  id task = orig_ams16_dt_sig ? orig_ams16_dt_sig(self, _cmd, effReq, sp, comp) : nil;
+  if (task && cfgAuth.length > 0) {
+    objc_setAssociatedObject(task, &kCfgAuthAssocKey, cfgAuth, OBJC_ASSOCIATION_COPY_NONATOMIC);
+  }
+  return task;
+}
+
+static id (*orig_ams16_dt)(id, SEL, id, id) = nullptr;
+static id hook_ams16_dt(id self, SEL _cmd, id req, id comp) {
+  NSData* cfgAuth = nil;
+  id effReq = ams16_prepare_and_trace(req, &cfgAuth);
+  id task = orig_ams16_dt ? orig_ams16_dt(self, _cmd, effReq, comp) : nil;
+  if (task && cfgAuth.length > 0) {
+    objc_setAssociatedObject(task, &kCfgAuthAssocKey, cfgAuth, OBJC_ASSOCIATION_COPY_NONATOMIC);
+  }
+  return task;
+}
+
+static void (*orig_ams16_complete)(id, SEL, id, id, id) = nullptr;
+static void hook_ams16_complete(id self, SEL _cmd, id task, id decodedObj, id error) {
+  NSURLRequest* req = (task && [task respondsToSelector:sel_registerName("currentRequest")])
+      ? ((NSURLRequest* (*)(id, SEL))objc_msgSend)(task, sel_registerName("currentRequest")) : nil;
+  if (!req && task && [task respondsToSelector:sel_registerName("originalRequest")]) {
+    req = ((NSURLRequest* (*)(id, SEL))objc_msgSend)(task, sel_registerName("originalRequest"));
+  }
+  NSURL* u = [req isKindOfClass:[NSURLRequest class]] ? req.URL : nil;
+  NSString* host = u.host.lowercaseString ?: @"";
+  NSString* path = u.path ?: @"/";
+  bool want_trace = host_wants_store_trace(host) &&
+                    ![host hasPrefix:@"bag."] &&
+                    ![host hasPrefix:@"init."] &&
+                    ![path containsString:@"/bag."];
+  NSData* cfgAuth = task ? (NSData*)objc_getAssociatedObject(task, &kCfgAuthAssocKey) : nil;
+  if (!cfgAuth && req) cfgAuth = (NSData*)objc_getAssociatedObject(req, &kCfgAuthAssocKey);
+
+  if (want_trace) {
+    long httpSt = 0;
+    NSString* actHdr = nil;
+    NSString* retryAfter = nil;
+    NSString* rct = nil;
+    NSString* setCk = @"none";
+    id resp = (task && [task respondsToSelector:sel_registerName("response")])
+        ? ((id (*)(id, SEL))objc_msgSend)(task, sel_registerName("response")) : nil;
+    if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+      NSHTTPURLResponse* hr = (NSHTTPURLResponse*)resp;
+      httpSt = static_cast<long>(hr.statusCode);
+      actHdr = [hr valueForHTTPHeaderField:@"X-Apple-Action"];
+      retryAfter = [hr valueForHTTPHeaderField:@"Retry-After"];
+      rct = [hr valueForHTTPHeaderField:@"Content-Type"];
+      setCk = set_cookie_names_only(hr);
+    }
+    long failType = 0, statusNum = -9999, errNum = 0;
+    int hasAcct = 0, hasTok = 0, clrTok = -1, hasDlg = 0, items = 0;
+    NSString* pkeys = @"none";
+    NSString* custMsg = nil;
+    NSString* errKey = nil;
+    if ([decodedObj isKindOfClass:[NSDictionary class]]) {
+      NSDictionary* pd = (NSDictionary*)decodedObj;
+      pkeys = join_key_names(pd);
+      id ft = pd[@"failureType"];
+      if ([ft respondsToSelector:@selector(integerValue)]) failType = [ft integerValue];
+      id st = pd[@"status"];
+      if ([st respondsToSelector:@selector(integerValue)]) statusNum = [st integerValue];
+      id en = pd[@"errorNumber"];
+      if ([en respondsToSelector:@selector(integerValue)]) errNum = [en integerValue];
+      if ([pd[@"errorMessageKey"] isKindOfClass:[NSString class]]) errKey = pd[@"errorMessageKey"];
+      hasAcct = (pd[@"accountInfo"] != nil || pd[@"dsPersonId"] != nil) ? 1 : 0;
+      hasTok = (pd[@"passwordToken"] != nil) ? 1 : 0;
+      if (pd[@"clearToken"] != nil) {
+        clrTok = [pd[@"clearToken"] respondsToSelector:@selector(boolValue)] ? ([pd[@"clearToken"] boolValue] ? 1 : 0) : 2;
+      }
+      hasDlg = [pd[@"dialog"] isKindOfClass:[NSDictionary class]] ? 1 : 0;
+      if ([pd[@"customerMessage"] isKindOfClass:[NSString class]]) custMsg = pd[@"customerMessage"];
+      NSArray* list = [pd[@"songList"] isKindOfClass:[NSArray class]] ? pd[@"songList"]
+                    : ([pd[@"items"] isKindOfClass:[NSArray class]] ? pd[@"items"] : nil);
+      if (list) items = static_cast<int>(list.count);
+      if (cfgAuth.length > 0 && httpSt == 200 && hasTok && !error) {
+        id dsObj = pd[@"dsPersonId"];
+        NSString* dsidStr = [dsObj isKindOfClass:[NSString class]] ? (NSString*)dsObj
+                          : ([dsObj isKindOfClass:[NSNumber class]] ? [(NSNumber*)dsObj stringValue] : nil);
+        schedule_configurator_bootstrap(cfgAuth, dsidStr);
+      }
+    }
+    if (cfgAuth.length > 0 && store_auth_was_throttled(error)) {
+      logf("StoreAuth16 throttled: starting Configurator session");
+      schedule_configurator_bootstrap(cfgAuth, nil);
+    }
+    NSString* errBrief = [error isKindOfClass:[NSError class]] ? describe_error_brief(error) : @"nil:0";
+    logf("StoreResp16 host=%s path=%s http=%ld ct=%s setck=[%s] keys=[%s] fail=%ld st=%ld errNo=%ld errKey=%s acct=%d tok=%d clr=%d items=%d dlg=%d act=%s ra=%s msg=%s err=%s",
+         host.UTF8String ?: "?", path.UTF8String ?: "/", httpSt,
+         rct ? rct.UTF8String : "none", setCk.UTF8String ?: "none", pkeys.UTF8String ?: "none",
+         failType, statusNum, errNum, errKey ? errKey.UTF8String : "none",
+         hasAcct, hasTok, clrTok, items, hasDlg,
+         actHdr ? actHdr.UTF8String : "none", retryAfter ? retryAfter.UTF8String : "none",
+         custMsg ? custMsg.UTF8String : "none", errBrief.UTF8String ?: "nil:0");
+    if (g_is_appstored && dd_is_buy_path(path)) {
+      uint64_t edsid = 0; NSString* ebhost = nil; NSString* esf = nil; NSString* extok = nil;
+      dd_extract_buy_context_from_task(task, nullptr, nullptr, &edsid, &ebhost, &esf, &extok, nullptr, nullptr);
+      maybe_trigger_fp_auto_enroll(edsid, extok, esf, ebhost);
+      if ([decodedObj isKindOfClass:[NSDictionary class]]) dd_fairplay_prefetch((NSDictionary*)decodedObj);
+    }
+  }
+  if (orig_ams16_complete) orig_ams16_complete(self, _cmd, task, decodedObj, error);
+}
+'''
+    ct = rep1(
+        ct,
+        'static void (*orig_sess_create)(id, SEL, id, unsigned long long, id, id, id) = nullptr;\n',
+        ios16_ams_hooks + '\nstatic void (*orig_sess_create)(id, SEL, id, unsigned long long, id, id, id) = nullptr;\n',
+        "auth_compat ios16 AMSURLSession hooks",
+    )
+    ct = ct.replace(
+        'added += hook_method("AMSURLSession", "createDataTaskWithRequest:signpostID:activity:dataTaskCreationCompletionHandler:requestCompletionHandler:", false, (IMP)hook_sess_create, (IMP*)&orig_sess_create);',
+        'added += hook_method("AMSURLSession", "createDataTaskWithRequest:signpostID:activity:dataTaskCreationCompletionHandler:requestCompletionHandler:", false, (IMP)hook_sess_create, (IMP*)&orig_sess_create);\n'
+        '      added += hook_method("AMSURLSession", "_prepareRequest:properties:error:", false, (IMP)hook_ams16_prep, (IMP*)&orig_ams16_prep);\n'
+        '      added += hook_method("AMSURLSession", "dataTaskWithRequest:signpostID:completionHandler:", false, (IMP)hook_ams16_dt_sig, (IMP*)&orig_ams16_dt_sig);\n'
+        '      added += hook_method("AMSURLSession", "dataTaskWithRequest:completionHandler:", false, (IMP)hook_ams16_dt, (IMP*)&orig_ams16_dt);\n'
+        '      added += hook_method("AMSURLSession", "_completeTask:decodedObject:error:", false, (IMP)hook_ams16_complete, (IMP*)&orig_ams16_complete);',
+    )
     cp.write_text(ct, encoding="utf-8")
     print("Patched src/auth_compat.mm")
 
