@@ -187,12 +187,28 @@ jobs:
           assert wft.count('\tquiet = true;\n') == 1
           open(wf_c, 'w').write(wft.replace('\tquiet = true;\n', '\tquiet = false;\n', 1))
 
-          # Expand kern.exec_inject buffer 512 -> 2048 so AuthCompat.dylib lists exact processes cleanly
+          # Expand kern.exec_inject buffer 512 -> 2048 and restore '*' wildcard (for /redwood/g * and /redwood/p *)
           ke_c = 'raphael/kernel/bsd/kern/kern_exec.c'
           ket = open(ke_c).read()
           assert 'static char exec_inject_conf[512];' in ket
-          open(ke_c, 'w').write(ket.replace('static char exec_inject_conf[512];', 'static char exec_inject_conf[2048];', 1))
-          report.append('PATCHED kern_exec.c: exec_inject_conf[2048]')
+          old_wc = (
+              '\t\t\tif (!matched && (size_t)(p - word) == namelen && namelen != 0 && liblen != 0 &&\n'
+              '\t\t\t    strncmp(word, name, namelen) == 0) {\n'
+              '\t\t\t\tmatched = true;         /* this group names this program; its library is added once */\n'
+              '\t\t\t}'
+          )
+          new_wc = (
+              '\t\t\tif (!matched && namelen != 0 && liblen != 0 &&\n'
+              '\t\t\t    (((size_t)(p - word) == 1 && word[0] == \'*\') ||\n'
+              '\t\t\t     ((size_t)(p - word) == namelen && strncmp(word, name, namelen) == 0))) {\n'
+              '\t\t\t\tmatched = true;         /* this group names this program or *; its library is added once */\n'
+              '\t\t\t}'
+          )
+          assert old_wc in ket
+          ket = ket.replace('static char exec_inject_conf[512];', 'static char exec_inject_conf[2048];', 1)
+          ket = ket.replace(old_wc, new_wc, 1)
+          open(ke_c, 'w').write(ket)
+          report.append('PATCHED kern_exec.c: exec_inject_conf[2048] + wildcard *')
 
           # === K34 PARITY C SOURCE PATCHES (eliminating all legacy binary code caves) ===
 
