@@ -167,9 +167,12 @@ jobs:
           )
           assert old_acc in fbt
           fbt = fbt.replace(old_acc, new_acc, 1)
-          fbt = fbt.replace('static TUNABLE(uint32_t, gFilter, "fb_filter", 2);', 'static TUNABLE(uint32_t, gFilter, "fb_filter", 1);', 1)
-          fbt = fbt.replace('static TUNABLE(uint32_t, gThreadPriority, "fb_pri", 92);', 'static TUNABLE(uint32_t, gThreadPriority, "fb_pri", 0);', 1)
+          # Keep 56b4ec43 fb_filter=2 (nearest during motion, bilinear settle) and fb_pri=92 (real-time presenter)
+          # to prevent tearing and stutter during Kuaishou/video playback!
+          assert 'static TUNABLE(uint32_t, gFilter, "fb_filter", 2);' in fbt
+          assert 'static TUNABLE(uint32_t, gThreadPriority, "fb_pri", 92);' in fbt
           open(fb_cpp, 'w').write(fbt)
+          report.append('KEPT MiniIOMobileFramebuffer.cpp: fb_filter=2 fb_pri=92 (tear-free video pacing)')
 
           ms_cpp = 'raphael/kernel/iokit/Kernel/MiniIOSurface.cpp'
           mst = open(ms_cpp).read()
