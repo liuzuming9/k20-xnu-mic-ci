@@ -2080,6 +2080,33 @@ static bool hook_method_checked(const char* cls_name, const char* sel_name, bool
         '  if (orig_app_post_main) orig_app_post_main(self, _cmd);\n'
         '  logf("AppInstallPostambleTask.main END");\n'
         '}\n'
+        'static __thread int t_in_ix_zip_init = 0;\n'
+        'typedef id (*ix_zip_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, NSUInteger, id, unsigned long long, unsigned long long) __attribute__((ns_returns_retained));\n'
+        'static ix_zip_init_fn_t orig_ix_zip_init = nullptr;\n'
+        'static id hook_ix_zip_init(__attribute__((ns_consumed)) id self, SEL _cmd, id name,\n'
+        '                           NSUInteger client, id opts,\n'
+        '                           unsigned long long archiveSize, unsigned long long diskNeeded)\n'
+        '    __attribute__((ns_returns_retained)) {\n'
+        '  t_in_ix_zip_init++;\n'
+        '  id r = orig_ix_zip_init ? orig_ix_zip_init(self, _cmd, name, client, opts, archiveSize, diskNeeded) : nil;\n'
+        '  t_in_ix_zip_init--;\n'
+        '  logf("IXPromisedStreamingZipTransfer init done ok=%d size=%llu disk=%llu", r != nil ? 1 : 0, archiveSize, diskNeeded);\n'
+        '  return r;\n'
+        '}\n'
+        'static NSString* (*orig_ix_zip_seed_tok)(id, SEL) = nullptr;\n'
+        'static NSString* hook_ix_zip_seed_tok(id self, SEL _cmd) {\n'
+        '  NSString* tok = orig_ix_zip_seed_tok ? orig_ix_zip_seed_tok(self, _cmd) : nil;\n'
+        '  if (t_in_ix_zip_init > 0 && (!tok || ![tok isKindOfClass:[NSString class]] || tok.length == 0)) {\n'
+        '    logf("IXPromisedStreamingZipTransferSeed empty sandboxExtensionToken -> placeholder (iOS 16 fsrep fix)");\n'
+        '    return @"hakios-no-sandbox";\n'
+        '  }\n'
+        '  return tok;\n'
+        '}\n'
+        'static BOOL hook_mi_validate_itunes_metadata(id self, SEL _cmd, NSError** errorOut) {\n'
+        '  (void)self; (void)_cmd;\n'
+        '  if (errorOut) *errorOut = nil;\n'
+        '  return YES;\n'
+        '}\n'
         'static void hook_app_inst_main(id self, SEL _cmd) {\n'
         '  g_appstored_stage.store("app_inst_main_enter", std::memory_order_release);\n',
         "auth_compat iOS 16 AppInstall*Task main hooks",
@@ -2099,6 +2126,8 @@ static bool hook_method_checked(const char* cls_name, const char* sel_name, bool
         '        added += hook_method_checked("AppInstallPostProcessTask", "main", false, (IMP)hook_app_postp_main, (IMP*)&orig_app_postp_main, "v16@0:8");\n'
         '        added += hook_method_checked("AppInstallPostambleTask", "main", false, (IMP)hook_app_post_main, (IMP*)&orig_app_post_main, "v16@0:8");\n'
         '        added += hook_method("NSFileManager", "fileSystemRepresentationWithPath:", false, (IMP)hook_fm_fsrep, (IMP*)&orig_fm_fsrep);\n'
+        '        added += hook_method_checked("IXPromisedStreamingZipTransfer", "initWithName:client:streamingZipOptions:archiveSize:diskSpaceNeeded:", false, (IMP)hook_ix_zip_init, (IMP*)&orig_ix_zip_init, nullptr);\n'
+        '        added += hook_method_checked("IXPromisedStreamingZipTransferSeed", "sandboxExtensionToken", false, (IMP)hook_ix_zip_seed_tok, (IMP*)&orig_ix_zip_seed_tok, "@16@0:8");\n'
         '        if (access(idroid_jbpath("/var/db/idroid-auth/disable_progress_hooks"), F_OK) != 0) {\n'
         '          added += hook_method_checked("ASDProgress", "setInstallCompletedUnitCount:", false, (IMP)hook_asd_set_install_units, (IMP*)&orig_asd_set_install_units, "v24@0:8q16");\n'
         '          added += hook_method_checked("ASDProgress", "setPhase:", false, (IMP)hook_asd_set_phase, (IMP*)&orig_asd_set_phase, "v24@0:8q16");\n'
@@ -2106,6 +2135,25 @@ static bool hook_method_checked(const char* cls_name, const char* sel_name, bool
         '        }\n'
         '        added += hook_method_checked("AppInstallInstallTask", "main", false, (IMP)hook_app_inst_main, (IMP*)&orig_app_inst_main, "v16@0:8");\n',
         "auth_compat ABI-checked appstored hooks",
+    )
+    ct = rep1(
+        ct,
+        '  if (g_is_installd) {\n'
+        '    added += hook_method("MICodeSigningVerifier", "_validateSignatureAndCopyInfoForURL:withOptions:error:",\n'
+        '                         true, (IMP)hook_mi_validate_sig, (IMP*)&orig_mi_validate_sig);\n'
+        '  }\n',
+        '  if (g_is_installd) {\n'
+        '    added += hook_method_checked("MICodeSigningVerifier", "_validateSignatureAndCopyInfoForURL:withOptions:error:",\n'
+        '                                 true, (IMP)hook_mi_validate_sig, (IMP*)&orig_mi_validate_sig, nullptr);\n'
+        '    bool itunes_meta_hooked = hook_method_checked("MIInstallableBundle", "_validateITunesMetadataOptionWithError:",\n'
+        '                                                  false, (IMP)hook_mi_validate_itunes_metadata, nullptr, nullptr);\n'
+        '    if (!itunes_meta_hooked) {\n'
+        '      itunes_meta_hooked = hook_method_checked("MIInstaller", "_validateITunesMetadataOptionWithError:",\n'
+        '                                               false, (IMP)hook_mi_validate_itunes_metadata, nullptr, nullptr);\n'
+        '    }\n'
+        '    added += itunes_meta_hooked ? 1 : 0;\n'
+        '  }\n',
+        "auth_compat installd HOOK_ABI and PR54 iTunesMetadata check",
     )
     ct = rep1(
         ct,
