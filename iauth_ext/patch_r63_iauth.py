@@ -1496,12 +1496,17 @@ static bool ani_contains_ci(const std::string& hay, const char* needle) {
     # r65: CRITICAL FIX — auth.itunes.apple.com/auth/v1/native/fast/ (with trailing slash) returns
     # HTTP 204 / 301 / 404 HTML, whereas /auth/v1/native/fast (NO trailing slash, matching nx789j)
     # returns HTTP 200 text/xml from MZAuth!
-    ct = rep1(
-        ct,
-        '    comps.path = @"/auth/v1/native/fast/";\n',
-        '    comps.path = @"/auth/v1/native/fast";\n',
-        "auth_compat strip trailing slash on /auth/v1/native/fast",
-    )
+    if '    comps.path = @"/auth/v1/native/fast/";\n' in ct:
+        ct = rep1(
+            ct,
+            '    comps.path = @"/auth/v1/native/fast/";\n',
+            '    comps.path = @"/auth/v1/native/fast";\n',
+            "auth_compat strip trailing slash on /auth/v1/native/fast",
+        )
+    else:
+        assert '    comps.path = @"/auth/v1/native/fast";\n' in ct, (
+            "missing /auth/v1/native/fast path assignment"
+        )
 
     # Also gate dt:1 helpers on read_auth_native_mode() == kMacFast so live A/B switching via auth_native_mode.txt works.
     ct = rep1(
