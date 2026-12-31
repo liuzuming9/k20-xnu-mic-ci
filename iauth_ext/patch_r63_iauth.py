@@ -2138,6 +2138,28 @@ static bool hook_method_checked(const char* cls_name, const char* sel_name, bool
     )
     ct = rep1(
         ct,
+        '  g_is_installd = (strcmp(g_proc, "installd") == 0);\n',
+        '  g_is_installd = (strcmp(g_proc, "installd") == 0);\n'
+        '  const bool is_mi_helper = (strcmp(g_proc, "com.apple.MobileInstallationHelperService") == 0);\n',
+        "auth_compat is_mi_helper flag",
+    )
+    ct = rep1(
+        ct,
+        '  if (!g_is_auth_proc && !g_is_store_proc && !g_is_installd) return;\n',
+        '  if (!g_is_auth_proc && !g_is_store_proc && !g_is_installd && !is_mi_helper) return;\n',
+        "auth_compat allow is_mi_helper",
+    )
+    ct = rep1(
+        ct,
+        '  install_all_hooks();\n'
+        '  if (!g_is_mad) {\n',
+        '  if (is_mi_helper) return;\n'
+        '  install_all_hooks();\n'
+        '  if (!g_is_mad) {\n',
+        "auth_compat mi_helper function_hooks only",
+    )
+    ct = rep1(
+        ct,
         '  if (g_is_installd) {\n'
         '    added += hook_method("MICodeSigningVerifier", "_validateSignatureAndCopyInfoForURL:withOptions:error:",\n'
         '                         true, (IMP)hook_mi_validate_sig, (IMP*)&orig_mi_validate_sig);\n'
@@ -2212,7 +2234,248 @@ static bool hook_method_checked(const char* cls_name, const char* sel_name, bool
     cp.write_text(ct, encoding="utf-8")
     print("Patched src/auth_compat.mm")
 
-    # ---- 5. src/idroid_fairplayd.mm (r66 download start/progress observability) ----
+    # ---- 5. src/function_hooks.mm (r70: clonefile/fclonefileat ENOTSUP fallback for UFS) ----
+    fh_path = root / "src/function_hooks.mm"
+    if fh_path.exists():
+        fht = fh_path.read_text(encoding="utf-8")
+        fht = rep1(
+            fht,
+            '#include <atomic>\n',
+            '#include <atomic>\n'
+            '#include <dirent.h>\n'
+            '#include <errno.h>\n'
+            '#include <fcntl.h>\n'
+            '#include <limits.h>\n'
+            '#include <stdlib.h>\n'
+            '#include <sys/stat.h>\n'
+            '#include <unistd.h>\n',
+            "function_hooks UFS includes",
+        )
+        clone_helpers = r'''
+// --- clonefile / fclonefileat ENOTSUP fallback for UFS-backed /private/var (HakiOS K20 Pro) ---
+static constexpr uint32_t kCloneNoFollow = 0x0001u;
+static constexpr uint32_t kCloneNoOwnerCopy = 0x0002u;
+static int (*orig_clonefile)(const char *, const char *, uint32_t) = NULL;
+static int (*orig_fclonefileat)(int, int, const char *, uint32_t) = NULL;
+static __thread int t_in_clonefile = 0;
+static std::atomic<uint32_t> g_clone_fb_count{0};
+
+static int copy_entry_no_clone(const char *src, const char *dst, uint32_t flags) {
+  struct stat st{};
+  int s_rc = (flags & kCloneNoFollow) ? lstat(src, &st) : stat(src, &st);
+  if (s_rc != 0) return -1;
+
+  struct stat dst_st{};
+  if (lstat(dst, &dst_st) == 0) {
+    errno = EEXIST;
+    return -1;
+  }
+
+  const bool copy_owner = ((flags & kCloneNoOwnerCopy) == 0) && (geteuid() == 0);
+  const mode_t target_mode = static_cast<mode_t>(st.st_mode & (copy_owner ? 07777 : 0777));
+  struct timespec ts[2] = {st.st_atimespec, st.st_mtimespec};
+
+  if (S_ISLNK(st.st_mode)) {
+    char linkbuf[PATH_MAX];
+    ssize_t llen = readlink(src, linkbuf, sizeof(linkbuf) - 1);
+    if (llen < 0) return -1;
+    linkbuf[llen] = '\0';
+    if (symlink(linkbuf, dst) != 0) return -1;
+    if (copy_owner) (void)lchown(dst, st.st_uid, st.st_gid);
+    (void)utimensat(AT_FDCWD, dst, ts, AT_SYMLINK_NOFOLLOW);
+    return 0;
+  }
+
+  if (S_ISDIR(st.st_mode)) {
+    if (mkdir(dst, static_cast<mode_t>((st.st_mode & 0777) | 0700)) != 0) return -1;
+    DIR *dp = opendir(src);
+    if (!dp) return -1;
+    int rc = 0;
+    int saved_err = 0;
+    struct dirent *de = nullptr;
+    while ((de = readdir(dp)) != nullptr) {
+      if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+      char csrc[PATH_MAX], cdst[PATH_MAX];
+      int n1 = snprintf(csrc, sizeof(csrc), "%s/%s", src, de->d_name);
+      int n2 = snprintf(cdst, sizeof(cdst), "%s/%s", dst, de->d_name);
+      if (n1 < 0 || n1 >= static_cast<int>(sizeof(csrc)) ||
+          n2 < 0 || n2 >= static_cast<int>(sizeof(cdst))) {
+        rc = -1;
+        saved_err = ENAMETOOLONG;
+        break;
+      }
+      if (copy_entry_no_clone(csrc, cdst, flags) != 0) {
+        rc = -1;
+        saved_err = errno;
+        break;
+      }
+    }
+    closedir(dp);
+    if (rc != 0) {
+      errno = saved_err;
+      return -1;
+    }
+    if (copy_owner) (void)chown(dst, st.st_uid, st.st_gid);
+    (void)chmod(dst, target_mode);
+    (void)utimensat(AT_FDCWD, dst, ts, 0);
+    return 0;
+  }
+
+  if (S_ISREG(st.st_mode)) {
+    int sfd = open(src, O_RDONLY | ((flags & kCloneNoFollow) ? O_NOFOLLOW : 0));
+    if (sfd < 0) return -1;
+    int dfd = open(dst, O_WRONLY | O_CREAT | O_EXCL, static_cast<mode_t>(st.st_mode & 0777));
+    if (dfd < 0) {
+      int e = errno;
+      close(sfd);
+      errno = e;
+      return -1;
+    }
+    constexpr size_t kBufSz = 262144;
+    uint8_t *buf = static_cast<uint8_t *>(malloc(kBufSz));
+    if (!buf) {
+      int e = errno;
+      close(dfd);
+      close(sfd);
+      unlink(dst);
+      errno = e;
+      return -1;
+    }
+    int rc = 0;
+    int saved_err = 0;
+    for (;;) {
+      ssize_t r = read(sfd, buf, kBufSz);
+      if (r < 0) {
+        if (errno == EINTR) continue;
+        rc = -1;
+        saved_err = errno;
+        break;
+      }
+      if (r == 0) break;
+      ssize_t off = 0;
+      while (off < r) {
+        ssize_t w = write(dfd, buf + off, static_cast<size_t>(r - off));
+        if (w < 0) {
+          if (errno == EINTR) continue;
+          rc = -1;
+          saved_err = errno;
+          break;
+        }
+        off += w;
+      }
+      if (rc != 0) break;
+    }
+    free(buf);
+    if (rc == 0) {
+      if (copy_owner) (void)fchown(dfd, st.st_uid, st.st_gid);
+      (void)fchmod(dfd, target_mode);
+      (void)futimens(dfd, ts);
+    }
+    close(sfd);
+    if (close(dfd) != 0 && rc == 0) {
+      rc = -1;
+      saved_err = errno;
+    }
+    if (rc != 0) {
+      unlink(dst);
+      errno = saved_err;
+      return -1;
+    }
+    return 0;
+  }
+
+  errno = ENOTSUP;
+  return -1;
+}
+
+static void log_clone_fb(const char *tag, int rc, int err, const char *src, const char *dst) {
+  uint32_t n = g_clone_fb_count.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n <= 5 || (n % 200) == 0) {
+    char msg[384];
+    snprintf(msg, sizeof(msg), "%s ENOTSUP->copy #%u rc=%d err=%d src=%.100s dst=%.100s",
+             tag, n, rc, err, src ? src : "?", dst ? dst : "?");
+    auth_compat_log_cstr(msg);
+  }
+}
+
+static int hook_clonefile(const char *src, const char *dst, uint32_t flags) {
+  int rc = orig_clonefile ? orig_clonefile(src, dst, flags) : -1;
+  if (rc == 0 || t_in_clonefile > 0) return rc;
+  if (errno != ENOTSUP && errno != EOPNOTSUPP) return rc;
+  if (!src || !dst) return rc;
+  t_in_clonefile++;
+  int fb = copy_entry_no_clone(src, dst, flags);
+  int fe = fb == 0 ? 0 : errno;
+  t_in_clonefile--;
+  log_clone_fb("clonefile", fb, fe, src, dst);
+  if (fb != 0) errno = fe;
+  return fb;
+}
+
+static int hook_fclonefileat(int srcfd, int dst_dirfd, const char *dst, uint32_t flags) {
+  int rc = orig_fclonefileat ? orig_fclonefileat(srcfd, dst_dirfd, dst, flags) : -1;
+  if (rc == 0 || t_in_clonefile > 0) return rc;
+  if (errno != ENOTSUP && errno != EOPNOTSUPP) return rc;
+  if (!dst) return rc;
+  char src_path[PATH_MAX];
+  char dst_path[PATH_MAX];
+  if (fcntl(srcfd, F_GETPATH, src_path) != 0) return rc;
+  if (dst[0] == '/') {
+    if (strlen(dst) >= sizeof(dst_path)) { errno = ENAMETOOLONG; return -1; }
+    strcpy(dst_path, dst);
+  } else {
+    char ddir[PATH_MAX];
+    if (dst_dirfd == AT_FDCWD) {
+      if (!getcwd(ddir, sizeof(ddir))) return rc;
+    } else if (fcntl(dst_dirfd, F_GETPATH, ddir) != 0) {
+      return rc;
+    }
+    int n = snprintf(dst_path, sizeof(dst_path), "%s/%s", ddir, dst);
+    if (n < 0 || n >= static_cast<int>(sizeof(dst_path))) { errno = ENAMETOOLONG; return -1; }
+  }
+  t_in_clonefile++;
+  int fb = copy_entry_no_clone(src_path, dst_path, flags);
+  int fe = fb == 0 ? 0 : errno;
+  t_in_clonefile--;
+  log_clone_fb("fclonefileat", fb, fe, src_path, dst_path);
+  if (fb != 0) errno = fe;
+  return fb;
+}
+'''
+        fht = rep1(
+            fht,
+            '// --- Installation ---\n',
+            clone_helpers + '\n// --- Installation ---\n',
+            "function_hooks clonefile helpers",
+        )
+        fht = rep1(
+            fht,
+            '  const bool store = in_list(process, kStoreProcs, sizeof(kStoreProcs) / sizeof(kStoreProcs[0]));\n'
+            '  if (!keychain && !store) return 0;\n',
+            '  static const char *const kInstallProcs[] = {\n'
+            '      "installd", "com.apple.MobileInstallationHelperService",\n'
+            '  };\n'
+            '  const bool store = in_list(process, kStoreProcs, sizeof(kStoreProcs) / sizeof(kStoreProcs[0]));\n'
+            '  const bool inst = in_list(process, kInstallProcs, sizeof(kInstallProcs) / sizeof(kInstallProcs[0]));\n'
+            '  if (!keychain && !store && !inst) return 0;\n',
+            "function_hooks kInstallProcs",
+        )
+        fht = rep1(
+            fht,
+            '  return installed;\n}\n',
+            '  if (inst) {\n'
+            '    void *cf_sym = dlsym(RTLD_DEFAULT, "clonefile");\n'
+            '    if (cf_sym) add(cf_sym, (void *)&hook_clonefile, (void **)&orig_clonefile);\n'
+            '    void *fca_sym = dlsym(RTLD_DEFAULT, "fclonefileat");\n'
+            '    if (fca_sym) add(fca_sym, (void *)&hook_fclonefileat, (void **)&orig_fclonefileat);\n'
+            '  }\n'
+            '  return installed;\n}\n',
+            "function_hooks install clonefile hooks",
+        )
+        fh_path.write_text(fht, encoding="utf-8")
+        print("Patched src/function_hooks.mm")
+
+    # ---- 6. src/idroid_fairplayd.mm (r66 download start/progress observability) ----
     fp_path = root / "src/idroid_fairplayd.mm"
     if fp_path.exists():
         ft = fp_path.read_text(encoding="utf-8")
