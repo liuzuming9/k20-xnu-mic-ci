@@ -2047,7 +2047,12 @@ static bool hook_method_checked(const char* cls_name, const char* sel_name, bool
         'static void hook_app_dl_main_ios16(id self, SEL _cmd) {\n'
         '  g_appstored_stage.store("app_dl16_enter", std::memory_order_release);\n'
         '  logf("AppInstallDownloadTask.main START");\n'
-        '  dd_prepare_app_download(self);\n'
+        '  NSError* prepErr = dd_prepare_app_download(self);\n'
+        '  if (prepErr) {\n'
+        '    logf("AppInstallDownloadTask.main ABORT err=%s", describe_error_brief(prepErr).UTF8String ?: "?");\n'
+        '    dd_unmute_local_transfer(self);\n'
+        '    return;\n'
+        '  }\n'
         '  g_appstored_stage.store("app_dl16_orig", std::memory_order_release);\n'
         '  if (orig_app_dl_main_ios16) orig_app_dl_main_ios16(self, _cmd);\n'
         '  dd_unmute_local_transfer(self);\n'
@@ -2110,6 +2115,52 @@ static bool hook_method_checked(const char* cls_name, const char* sel_name, bool
         "auth_compat init appstored crash logger",
     )
 
+    # r68: skip IXPromisedStreamingZipTransfer stand-in promise on iOS < 17 (crashes InstallCoordination
+    # with fileSystemRepresentationWithPath:"" on iOS 16.5 when streamingZipOptions is empty)
+    ct = rep1(
+        ct,
+        'static id<IDroidZipPromise> dd_start_home_progress(id dlTask, uint64_t total) {\n',
+        'static id<IDroidZipPromise> dd_start_home_progress(id dlTask, uint64_t total) {\n'
+        '  if (kCFCoreFoundationVersionNumber < 2000.0) {\n'
+        '    (void)dlTask; (void)total;\n'
+        '    logf("home screen progress skipped on iOS < 17 (InstallCoordination fsrep guard)");\n'
+        '    return nil;\n'
+        '  }\n',
+        "auth_compat guard dd_start_home_progress on iOS < 17",
+    )
+    ct = rep1(
+        ct,
+        '  if (![(id<IDroidInstallCoordinator>)coordinator setAppAssetPromise:promise error:&error]) {\n',
+        '  BOOL okPromise = NO;\n'
+        '  @try { okPromise = [(id<IDroidInstallCoordinator>)coordinator setAppAssetPromise:promise error:&error]; }\n'
+        '  @catch (NSException* ex) { logf("home screen progress exception %s", ex.reason.UTF8String ?: "?"); return nil; }\n'
+        '  if (!okPromise) {\n',
+        "auth_compat try-catch setAppAssetPromise",
+    )
+    # r68: also log first source_total seen in dd_fairplay_prepare_asset
+    ct = rep1(
+        ct,
+        '      if (percent != shown) {\n'
+        '        if (shown < 0) homePromise = dd_start_home_progress(dlTask, total);\n',
+        '      if (percent != shown) {\n'
+        '        if (shown < 0) {\n'
+        '          logf("FairPlay asset downloading item=%llu id=%s total=%llu", static_cast<unsigned long long>(itemId), assetId.UTF8String ?: "?", static_cast<unsigned long long>(total));\n'
+        '          homePromise = dd_start_home_progress(dlTask, total);\n'
+        '        }\n',
+        "auth_compat log first source_total",
+    )
+    # r68: also log completion of dd_prepare_app_download rewrite
+    ct = rep1(
+        ct,
+        '        if (!abortError && !fairplayDone && dpLen > 0 && haveAsset) {\n',
+        '        if (fairplayDone) {\n'
+        '          logf("AppInstallDownloadTask package rewritten -> local fairplayd asset item=%llu", static_cast<unsigned long long>(itemId));\n'
+        '        }\n'
+        '        if (!abortError && !fairplayDone && dpLen > 0 && haveAsset) {\n',
+        "auth_compat log rewrite completion",
+    )
+    # r68: allow r67->r68 without reusing stale .r67_done (build_r68_llvm18.py sets .r68_done)
+
     cp.write_text(ct, encoding="utf-8")
     print("Patched src/auth_compat.mm")
 
@@ -2134,8 +2185,8 @@ static bool hook_method_checked(const char* cls_name, const char* sel_name, bool
             '      update_job_if_active(id, job);\n'
             '      if (total > 0) {\n'
             '        int pct = static_cast<int>((received * 100ULL) / total);\n'
-            '        int bucket = pct / 25;\n'
-            '        if (bucket > last_pct_bucket && bucket >= 1 && bucket <= 3) {\n'
+            '        int bucket = (last_pct_bucket < 0) ? 0 : (pct / 10);\n'
+            '        if (last_pct_bucket < 0 || (bucket > last_pct_bucket && bucket >= 1 && bucket <= 9)) {\n'
             '          last_pct_bucket = bucket;\n'
             '          logf("DLPROG id=%s item=%llu pct=%d recv=%llu total=%llu", id.c_str(),\n'
             '               static_cast<unsigned long long>(item_id), pct,\n'
@@ -2152,6 +2203,47 @@ static bool hook_method_checked(const char* cls_name, const char* sel_name, bool
             '    bool downloaded = download_to_file(url_text, headers, source, on_progress, is_cancelled, &err);\n'
         )
         ft = rep1(ft, old_dl_prog, new_dl_prog, "fairplayd DLSTRT/DLPROG")
+        # r68: deduplicate running/ready FairPlay jobs for the same item_id so appstored restarts
+        # or retries reuse the in-flight download instead of exhausting kMaxRunningJobs=4.
+        old_queue_blk = (
+            '        cleanup_jobs(false);\n'
+            '        size_t running = 0;\n'
+            '        {\n'
+            '          std::lock_guard<std::mutex> lk(g_jobs_mu);\n'
+            '          for (const auto& kv : g_jobs) {\n'
+            '            if (kv.second.state == "running") ++running;\n'
+            '          }\n'
+            '        }\n'
+            '        if (running >= kMaxRunningJobs) {\n'
+        )
+        new_queue_blk = (
+            '        cleanup_jobs(false);\n'
+            '        uint64_t req_item_id = body[@"item_id"] ? parse_u64_obj(body[@"item_id"]) : 0;\n'
+            '        size_t running = 0;\n'
+            '        std::string reuse_id, reuse_state;\n'
+            '        {\n'
+            '          std::lock_guard<std::mutex> lk(g_jobs_mu);\n'
+            '          for (auto& kv : g_jobs) {\n'
+            '            if (kv.second.state == "running") ++running;\n'
+            '            if (req_item_id > 0 && kv.second.item_id == req_item_id &&\n'
+            '                (kv.second.state == "running" || kv.second.state == "ready")) {\n'
+            '              reuse_id = kv.first;\n'
+            '              reuse_state = kv.second.state;\n'
+            '              kv.second.last_access_ms = now_ms();\n'
+            '              break;\n'
+            '            }\n'
+            '          }\n'
+            '        }\n'
+            '        if (!reuse_id.empty()) {\n'
+            '          for (auto& s : sinfs) ipa::secure_zero(s);\n'
+            '          logf("REUSE  id=%s item=%llu state=%s", reuse_id.c_str(),\n'
+            '               static_cast<unsigned long long>(req_item_id), reuse_state.c_str());\n'
+            '          reply_json(fd, 200, "OK", @{@"ok": @YES,\n'
+            '                                       @"id": [NSString stringWithUTF8String:reuse_id.c_str()],\n'
+            '                                       @"state": [NSString stringWithUTF8String:reuse_state.c_str()]});\n'
+            '        } else if (running >= kMaxRunningJobs) {\n'
+        )
+        ft = rep1(ft, old_queue_blk, new_queue_blk, "fairplayd reuse existing item job")
         fp_path.write_text(ft, encoding="utf-8")
         print("Patched src/idroid_fairplayd.mm")
 
