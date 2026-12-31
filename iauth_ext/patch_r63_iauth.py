@@ -1848,7 +1848,27 @@ static void appstored_uncaught_exception(NSException* exc) {
   const char* stage = g_appstored_stage.load(std::memory_order_acquire);
   logf("[CRASH] NSException name=%s reason=%s stage=%s",
        exc.name.UTF8String ?: "?", exc.reason.UTF8String ?: "?", stage ? stage : "?");
+  NSArray<NSString*>* syms = exc.callStackSymbols;
+  for (NSUInteger i = 0; i < syms.count && i < 24; ++i) {
+    logf("[CRASH_CS %2lu] %s", static_cast<unsigned long>(i), syms[i].UTF8String ?: "?");
+  }
   if (g_prev_exc_handler) g_prev_exc_handler(exc);
+}
+
+static const char* (*orig_fm_fsrep)(id, SEL, NSString*) = nullptr;
+static const char* hook_fm_fsrep(id self, SEL _cmd, NSString* path) {
+  if (!path || ![path isKindOfClass:[NSString class]] || path.length == 0) {
+    const char* stage = g_appstored_stage.load(std::memory_order_acquire);
+    logf("[FSREP_NIL] path=%s len=%lu stage=%s",
+         path ? "empty" : "nil",
+         [path isKindOfClass:[NSString class]] ? static_cast<unsigned long>(path.length) : 0UL,
+         stage ? stage : "?");
+    NSArray<NSString*>* syms = [NSThread callStackSymbols];
+    for (NSUInteger i = 0; i < syms.count && i < 20; ++i) {
+      logf("[FSREP_CS %2lu] %s", static_cast<unsigned long>(i), syms[i].UTF8String ?: "?");
+    }
+  }
+  return orig_fm_fsrep ? orig_fm_fsrep(self, _cmd, path) : nullptr;
 }
 
 static void install_appstored_crash_logger() {
@@ -2018,9 +2038,41 @@ static bool hook_method_checked(const char* cls_name, const char* sel_name, bool
     ct = rep1(
         ct,
         'static void hook_app_inst_main(id self, SEL _cmd) {\n',
+        'static void (*orig_app_dl_main_ios16)(id, SEL) = nullptr;\n'
+        'static void hook_app_dl_main_ios16(id self, SEL _cmd) {\n'
+        '  g_appstored_stage.store("app_dl16_enter", std::memory_order_release);\n'
+        '  logf("AppInstallDownloadTask.main START");\n'
+        '  dd_prepare_app_download(self);\n'
+        '  g_appstored_stage.store("app_dl16_orig", std::memory_order_release);\n'
+        '  if (orig_app_dl_main_ios16) orig_app_dl_main_ios16(self, _cmd);\n'
+        '  dd_unmute_local_transfer(self);\n'
+        '  g_appstored_stage.store("app_dl16_end", std::memory_order_release);\n'
+        '  logf("AppInstallDownloadTask.main END");\n'
+        '}\n'
+        'static void (*orig_app_pre_main)(id, SEL) = nullptr;\n'
+        'static void hook_app_pre_main(id self, SEL _cmd) {\n'
+        '  g_appstored_stage.store("app_preamble", std::memory_order_release);\n'
+        '  logf("AppInstallPreambleTask.main START");\n'
+        '  if (orig_app_pre_main) orig_app_pre_main(self, _cmd);\n'
+        '  logf("AppInstallPreambleTask.main END");\n'
+        '}\n'
+        'static void (*orig_app_postp_main)(id, SEL) = nullptr;\n'
+        'static void hook_app_postp_main(id self, SEL _cmd) {\n'
+        '  g_appstored_stage.store("app_postprocess", std::memory_order_release);\n'
+        '  logf("AppInstallPostProcessTask.main START");\n'
+        '  if (orig_app_postp_main) orig_app_postp_main(self, _cmd);\n'
+        '  logf("AppInstallPostProcessTask.main END");\n'
+        '}\n'
+        'static void (*orig_app_post_main)(id, SEL) = nullptr;\n'
+        'static void hook_app_post_main(id self, SEL _cmd) {\n'
+        '  g_appstored_stage.store("app_postamble", std::memory_order_release);\n'
+        '  logf("AppInstallPostambleTask.main START");\n'
+        '  if (orig_app_post_main) orig_app_post_main(self, _cmd);\n'
+        '  logf("AppInstallPostambleTask.main END");\n'
+        '}\n'
         'static void hook_app_inst_main(id self, SEL _cmd) {\n'
         '  g_appstored_stage.store("app_inst_main_enter", std::memory_order_release);\n',
-        "auth_compat hook_app_inst_main stage",
+        "auth_compat iOS 16 AppInstall*Task main hooks",
     )
     ct = rep1(
         ct,
@@ -2032,6 +2084,11 @@ static bool hook_method_checked(const char* cls_name, const char* sel_name, bool
         '        added += hook_method("AppInstallInstallTask", "main", false, (IMP)hook_app_inst_main, (IMP*)&orig_app_inst_main);\n',
         '        added += hook_method_checked("PurchaseImportTask", "main", false, (IMP)hook_import_purchase_main, (IMP*)&orig_import_purchase_main, "v16@0:8");\n'
         '        added += hook_method_checked("AppInstallDownloadTask", "mainWithCompletionHandler:", false, (IMP)hook_app_dl_main, (IMP*)&orig_app_dl_main, "v24@0:8@?16");\n'
+        '        added += hook_method_checked("AppInstallDownloadTask", "main", false, (IMP)hook_app_dl_main_ios16, (IMP*)&orig_app_dl_main_ios16, "v16@0:8");\n'
+        '        added += hook_method_checked("AppInstallPreambleTask", "main", false, (IMP)hook_app_pre_main, (IMP*)&orig_app_pre_main, "v16@0:8");\n'
+        '        added += hook_method_checked("AppInstallPostProcessTask", "main", false, (IMP)hook_app_postp_main, (IMP*)&orig_app_postp_main, "v16@0:8");\n'
+        '        added += hook_method_checked("AppInstallPostambleTask", "main", false, (IMP)hook_app_post_main, (IMP*)&orig_app_post_main, "v16@0:8");\n'
+        '        added += hook_method("NSFileManager", "fileSystemRepresentationWithPath:", false, (IMP)hook_fm_fsrep, (IMP*)&orig_fm_fsrep);\n'
         '        if (access(idroid_jbpath("/var/db/idroid-auth/disable_progress_hooks"), F_OK) != 0) {\n'
         '          added += hook_method_checked("ASDProgress", "setInstallCompletedUnitCount:", false, (IMP)hook_asd_set_install_units, (IMP*)&orig_asd_set_install_units, "v24@0:8q16");\n'
         '          added += hook_method_checked("ASDProgress", "setPhase:", false, (IMP)hook_asd_set_phase, (IMP*)&orig_asd_set_phase, "v24@0:8q16");\n'
