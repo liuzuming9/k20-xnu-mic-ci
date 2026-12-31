@@ -2185,6 +2185,39 @@ static bool hook_method_checked(const char* cls_name, const char* sel_name, bool
         "auth_compat init appstored crash logger",
     )
 
+    # r71: WeatherKit synchronous Mescal signing (+[AMSMescal signatureFromData:type:bag:error:])
+    # and kStoreProcs inclusion for com.apple.weatherkit.authservice (mirroring hakios-xnu-kernel ca47162).
+    ct = rep1(
+        ct,
+        '  return orig_mescal_sig_promise ? orig_mescal_sig_promise(self, _cmd, data, type, bag) : nil;\n}\n',
+        '  return orig_mescal_sig_promise ? orig_mescal_sig_promise(self, _cmd, data, type, bag) : nil;\n}\n\n'
+        'static id (*orig_mescal_sig_sync)(id, SEL, id, NSInteger, id, NSError* __autoreleasing*) = nullptr;\n'
+        'static id hook_mescal_sig_sync(id self, SEL _cmd, id data, NSInteger type, id bag, NSError* __autoreleasing* error) {\n'
+        '  if ([data isKindOfClass:[NSData class]]) {\n'
+        '    NSData* sig = fetch_mescal_signature(data);\n'
+        '    if (sig) {\n'
+        '      if (error) *error = nil;\n'
+        '      return sig;\n'
+        '    }\n'
+        '  }\n'
+        '  return orig_mescal_sig_sync ? orig_mescal_sig_sync(self, _cmd, data, type, bag, error) : nil;\n'
+        '}\n',
+        "auth_compat hook_mescal_sig_sync",
+    )
+    ct = rep1(
+        ct,
+        '    added += hook_method("AMSMescal", "signaturePromiseFromData:type:bag:", true, (IMP)hook_mescal_sig_promise, (IMP*)&orig_mescal_sig_promise);\n',
+        '    added += hook_method("AMSMescal", "signaturePromiseFromData:type:bag:", true, (IMP)hook_mescal_sig_promise, (IMP*)&orig_mescal_sig_promise);\n'
+        '    added += hook_method("AMSMescal", "signatureFromData:type:bag:error:", true, (IMP)hook_mescal_sig_sync, (IMP*)&orig_mescal_sig_sync);\n',
+        "auth_compat install signatureFromData hook",
+    )
+    ct = rep1(
+        ct,
+        '      "WeatherWidget", "Stocks", "Music", "accountsd",',
+        '      "WeatherWidget", "com.apple.weatherkit.authservice", "Stocks", "Music", "accountsd",',
+        "auth_compat weatherkit authservice proc",
+    )
+
     # r68: skip IXPromisedStreamingZipTransfer stand-in promise on iOS < 17 (crashes InstallCoordination
     # with fileSystemRepresentationWithPath:"" on iOS 16.5 when streamingZipOptions is empty)
     ct = rep1(
